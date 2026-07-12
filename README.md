@@ -31,7 +31,6 @@
 - [Overview](#overview)
 - [Why JobFlow](#why-jobflow)
 - [Feature Matrix](#feature-matrix)
-- [Screenshots](#screenshots)
 - [Architecture](#architecture)
 - [Entity-Relationship Model](#entity-relationship-model)
 - [Repository Structure](#repository-structure)
@@ -96,22 +95,6 @@ If you're building an internal tool, a SaaS backend, or anything that doesn't ne
 - 🐳 Docker Compose for one-command local infrastructure
 - 🧪 Integration test suite proving concurrency safety, not just unit-level correctness
 
----
-
-## Screenshots
-
-| | |
-|---|---|
-| **Sign In** | **Overview** |
-| ![Sign in](./docs/screenshots/login.png) | ![Overview](./docs/screenshots/overview.png) |
-| **Queues** | **Job Explorer** |
-| ![Queues](./docs/screenshots/queues.png) | ![Job Explorer](./docs/screenshots/job-explorer.png) |
-| **Workers** | **Scheduled Jobs** |
-| ![Workers](./docs/screenshots/workers.png) | ![Scheduled](./docs/screenshots/scheduled.png) |
-| **Dead Letter Queue** | **Analytics** |
-| ![Dead Letter Queue](./docs/screenshots/dead-letter.png) | ![Analytics](./docs/screenshots/analytics.png) |
-
-> Full-size screenshots and a detailed walkthrough are in [`JobFlow_Architecture_and_Design.docx`](./JobFlow_Architecture_and_Design.docx).
 
 ---
 
