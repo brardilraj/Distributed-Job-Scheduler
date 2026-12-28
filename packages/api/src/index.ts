@@ -1,116 +1,59 @@
-// @ts-nocheck
-import Fastify from "fastify";
-import fastifyJwt from "@fastify/jwt";
-import fastifyCors from "@fastify/cors";
-import fastifyHelmet from "@fastify/helmet";
-import fastifyRateLimit from "@fastify/rate-limit";
-import dotenv from "dotenv";
-import path from "path";
+import { createDb, loadEnv } from "@job-scheduler/shared/db";
+import { GeminiModel } from "./agent/gemini";
+import type { TokenUser } from "./middleware/auth";
+import { buildApp } from "./app";
+import { loadConfig } from "./config";
+import { startLiveUpdates } from "./realtime/liveUpdates";
+import { startMaintenance } from "./services/maintenance";
 
-// Load env from root
-dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
-
-import { errorHandler } from "./middleware/errorHandler";
-import { authRoutes } from "./routes/auth";
-import { orgsRoutes } from "./routes/orgs";
-import { queuesRoutes } from "./routes/queues";
-import { jobsRoutes } from "./routes/jobs";
-import { workersRoutes } from "./routes/workers";
-import { dlqRoutes } from "./routes/dlq";
-import { scheduledRoutes } from "./routes/scheduled";
-import { metricsRoutes } from "./routes/metrics";
-import { schedulerService } from "./services/schedulerService";
-import { wsManager } from "./websocket/wsManager";
-
-const app = Fastify({
-  logger: {
-    transport:
-      process.env.NODE_ENV !== "production"
-        ? { target: "pino-pretty", options: { colorize: true } }
-        : undefined,
-  },
-});
-
-async function bootstrap() {
-  // ── Security plugins ──────────────────────────────────────────────────────
-  await app.register(fastifyHelmet, {
-    contentSecurityPolicy: false, // Relaxed for API
+async function main(): Promise<void> {
+  loadEnv();
+  const config = loadConfig();
+  const { db, client, close } = createDb(config.databaseUrl, { max: 20 });
+  const { app, diagnosis } = await buildApp({
+    db,
+    model: config.geminiApiKey ? new GeminiModel(config.geminiApiKey, config.geminiModel) : null,
+    modelName: config.geminiModel,
+    jwtSecret: config.jwtSecret,
+    jwtExpiresIn: config.jwtExpiresIn,
+    corsOrigins: config.corsOrigins,
+    rateLimitPerMinute: config.rateLimitPerMinute,
+    staleTimeoutMs: config.staleTimeoutMs,
+    logger: {
+      level: process.env.LOG_LEVEL ?? "info",
+      transport:
+        process.env.NODE_ENV === "production"
+          ? undefined
+          : { target: "pino-pretty", options: { ignore: "pid,hostname", translateTime: "HH:MM:ss" } },
+    },
   });
-
-  await app.register(fastifyCors, {
-    origin: process.env.CORS_ORIGIN ?? ["http://localhost:5173", "http://localhost:3000"],
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+  const stopLiveUpdates = await startLiveUpdates({
+    server: app.server,
+    client,
+    db,
+    verifyToken: (token) => app.jwt.verify<TokenUser & { exp?: number }>(token),
+    log: app.log,
   });
+  const stopMaintenance = startMaintenance(db, diagnosis, config.staleTimeoutMs, app.log);
 
-  // ── Rate limiting ──────────────────────────────────────────────────────────
-  await app.register(fastifyRateLimit, {
-    max: 200,
-    timeWindow: "1 minute",
-    skipOnError: false,
-    keyGenerator: (request) =>
-      (request.headers["x-api-key"] as string) || request.ip,
-    errorResponseBuilder: (_, context) => ({
-      error: "Too Many Requests",
-      message: `Rate limit exceeded. Try again in ${context.after}`,
-      retryAfter: context.after,
-    }),
-  });
+  await app.listen({ port: config.port, host: config.host });
+  if (!config.geminiApiKey) app.log.info("GEMINI_API_KEY is not set, so AI diagnosis is off. Everything else works.");
 
-  // ── Authentication ────────────────────────────────────────────────────────
-  await app.register(fastifyJwt, {
-    secret: process.env.JWT_SECRET!,
-  });
-
-  // ── Global error handler ──────────────────────────────────────────────────
-  app.setErrorHandler(errorHandler);
-
-  // ── Routes ───────────────────────────────────────────────────────────────
-  await app.register(authRoutes, { prefix: "/api/auth" });
-  await app.register(orgsRoutes, { prefix: "/api/orgs" });
-  await app.register(queuesRoutes, { prefix: "/api" });
-  await app.register(jobsRoutes, { prefix: "/api" });
-  await app.register(workersRoutes, { prefix: "/api" });
-  await app.register(dlqRoutes, { prefix: "/api" });
-  await app.register(scheduledRoutes, { prefix: "/api" });
-  await app.register(metricsRoutes, { prefix: "/api" });
-
-  // ── Health check ──────────────────────────────────────────────────────────
-  app.get("/health", async () => ({
-    status: "ok",
-    timestamp: new Date(),
-    version: "1.0.0",
-    uptime: process.uptime(),
-  }));
-
-  // ── WebSocket server ──────────────────────────────────────────────────────
-  const wsPort = parseInt(process.env.WS_PORT ?? "3002");
-  wsManager.initialize(wsPort);
-
-  // ── Background scheduler ──────────────────────────────────────────────────
-  await schedulerService.start();
-
-  // ── Start HTTP server ─────────────────────────────────────────────────────
-  const port = parseInt(process.env.API_PORT ?? "3001");
-  const host = process.env.API_HOST ?? "0.0.0.0";
-
-  await app.listen({ port, host });
-  app.log.info(`🚀 API Server running at http://${host}:${port}`);
-  app.log.info(`📡 WebSocket Server running at ws://${host}:${wsPort}`);
-
-  // ── Graceful shutdown ─────────────────────────────────────────────────────
-  const shutdown = async (signal: string) => {
-    app.log.info({ signal }, "Shutting down...");
-    wsManager.close();
+  let stopping = false;
+  const shutdown = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    stopMaintenance();
+    await stopLiveUpdates();
     await app.close();
+    await close();
     process.exit(0);
   };
-
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }
 
-bootstrap().catch((err) => {
-  console.error("Failed to start server:", err);
+main().catch((err: Error) => {
+  console.error(`The API could not start: ${err.message}`);
   process.exit(1);
 });

@@ -1,147 +1,136 @@
-// @ts-nocheck
-import { FastifyInstance, FastifyRequest } from "fastify";
-import { z } from "zod";
-import { db } from "../db";
-import { deadLetterQueue, jobs, queues } from "../db/schema";
-import { eq, desc, and, count } from "drizzle-orm";
+import type { FastifyInstance } from "fastify";
+import { and, count, desc, eq } from "drizzle-orm";
+import { z } from "zod/v4";
+import type { AgentStatus, DlqDetail, DlqListItem, Paginated } from "@job-scheduler/shared";
+import { deadLetterQueue, jobs, notify, queues } from "@job-scheduler/shared/db";
+import type { Deps } from "../deps";
+import { notFound } from "../errors";
+import { requireAccess } from "../middleware/access";
 import { authenticate } from "../middleware/auth";
-import { aiService } from "../services/aiService";
+import { requeueJob } from "../services/jobs";
+import { dlqListColumns } from "../services/stats";
+import { pageQuery, pagination } from "./query";
 
-export async function dlqRoutes(app: FastifyInstance) {
-  // GET /api/projects/:projectId/dlq
-  app.get("/projects/:projectId/dlq", { preHandler: authenticate }, async (
-    request: FastifyRequest<{
-      Params: { projectId: string };
-      Querystring: { page?: string; limit?: string; reviewed?: string };
-    }>,
-    reply
-  ) => {
-    const page = parseInt(request.query.page ?? "1");
-    const limit = Math.min(parseInt(request.query.limit ?? "20"), 100);
-    const offset = (page - 1) * limit;
+const listQuery = pageQuery.extend({
+  state: z.enum(["open", "reviewed", "all"]).default("open"),
+  queueId: z.string().uuid().optional(),
+});
 
-    // Join through queues to filter by project
-    const entries = await db
-      .select({
-        dlq: deadLetterQueue,
-        jobName: jobs.name,
-        payload: jobs.payload,
-        queueName: queues.name,
-      })
-      .from(deadLetterQueue)
-      .innerJoin(jobs, eq(deadLetterQueue.jobId, jobs.id))
-      .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
-      .where(eq(queues.projectId, request.params.projectId))
-      .orderBy(desc(deadLetterQueue.movedAt))
-      .limit(limit)
-      .offset(offset);
+type ProjectParams = { Params: { projectId: string } };
+type DlqParams = { Params: { dlqId: string } };
 
-    const [{ total }] = await db
-      .select({ total: count() })
-      .from(deadLetterQueue)
-      .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
-      .where(eq(queues.projectId, request.params.projectId));
+export function dlqRoutes({ db, diagnosis }: Deps) {
+  return async (app: FastifyInstance): Promise<void> => {
+    app.get<ProjectParams>(
+      "/projects/:projectId/dlq",
+      { preHandler: requireAccess(db, "project", "viewer") },
+      async (request): Promise<Paginated<DlqListItem>> => {
+        const { page, limit, state, queueId } = listQuery.parse(request.query);
+        const where = and(
+          eq(queues.projectId, request.params.projectId),
+          state === "all" ? undefined : eq(deadLetterQueue.reviewed, state === "reviewed"),
+          queueId ? eq(deadLetterQueue.queueId, queueId) : undefined
+        );
+        const [rows, [total]] = await Promise.all([
+          db
+            .select(dlqListColumns)
+            .from(deadLetterQueue)
+            .innerJoin(jobs, eq(deadLetterQueue.jobId, jobs.id))
+            .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
+            .where(where)
+            .orderBy(desc(deadLetterQueue.movedAt), desc(deadLetterQueue.id))
+            .limit(limit)
+            .offset((page - 1) * limit),
+          db
+            .select({ n: count() })
+            .from(deadLetterQueue)
+            .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
+            .where(where),
+        ]);
+        return { data: rows, pagination: pagination(page, limit, total?.n ?? 0) };
+      }
+    );
 
-    const formattedEntries = entries.map((entry) => ({
-      id: entry.dlq.id,
-      jobId: entry.dlq.job_id,
-      job: { name: entry.jobName, payload: (entry as any).payload },
-      queue: { name: entry.queueName },
-      attemptCount: entry.dlq.attempt_count,
-      finalError: entry.dlq.final_error,
-      finalStack: entry.dlq.final_stack,
-      reason: entry.dlq.reason,
-      createdAt: entry.dlq.moved_at,
-    }));
+    app.get<DlqParams>(
+      "/dlq/:dlqId",
+      { preHandler: requireAccess(db, "dlq", "viewer") },
+      async (request): Promise<DlqDetail> => {
+        const [entry] = await db
+          .select({
+            ...dlqListColumns,
+            finalStack: deadLetterQueue.finalStack,
+            payload: jobs.payload,
+            jobStatus: jobs.status,
+          })
+          .from(deadLetterQueue)
+          .innerJoin(jobs, eq(deadLetterQueue.jobId, jobs.id))
+          .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
+          .where(eq(deadLetterQueue.id, request.params.dlqId));
+        if (!entry) throw notFound("Dead letter entry");
+        return entry;
+      }
+    );
 
-    return {
-      data: formattedEntries,
-      pagination: { page, limit, total: Number(total), pages: Math.ceil(Number(total) / limit) },
-    };
-  });
+    /** Replays the job: back to the queue with a full set of attempts. */
+    app.post<DlqParams>(
+      "/dlq/:dlqId/retry",
+      { preHandler: requireAccess(db, "dlq", "member") },
+      async (request) => {
+        const [entry] = await db
+          .select({ jobId: deadLetterQueue.jobId })
+          .from(deadLetterQueue)
+          .where(eq(deadLetterQueue.id, request.params.dlqId));
+        if (!entry) throw notFound("Dead letter entry");
+        return requeueJob(db, request.access.projectId, entry.jobId);
+      }
+    );
 
-  // POST /api/dlq/:id/retry — requeue from DLQ
-  app.post("/dlq/:id/retry", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const [entry] = await db
-      .select()
-      .from(deadLetterQueue)
-      .where(eq(deadLetterQueue.id, request.params.id))
-      .limit(1);
+    /** Marks the entry as reviewed. The job stays dead and nothing is deleted. */
+    app.post<DlqParams>(
+      "/dlq/:dlqId/discard",
+      { preHandler: requireAccess(db, "dlq", "member") },
+      async (request) => {
+        const { dlqId } = request.params;
+        await db.update(deadLetterQueue).set({ reviewed: true }).where(eq(deadLetterQueue.id, dlqId));
+        await notify(db, { type: "dlq.updated", projectId: request.access.projectId, dlqId });
+        return { reviewed: true };
+      }
+    );
 
-    if (!entry) return reply.code(404).send({ error: "Not Found" });
+    // ── Failure diagnosis ────────────────────────────────────────────────────
 
-    // Reset job back to queued
-    await Promise.all([
-      db.update(jobs).set({
-        status: "queued",
-        runAt: new Date().toISOString(),
-        attemptCount: 0,
-        errorMessage: null,
-        errorStack: null,
-        claimedAt: null,
-        startedAt: null,
-        completedAt: null,
-        failedAt: null,
-        workerId: null,
-        updatedAt: new Date().toISOString(),
-      } as any).where(eq(jobs.id, entry.job_id || entry.jobId)),
+    app.get("/agent/status", { preHandler: authenticate }, async (): Promise<AgentStatus> => diagnosis.status());
 
-      db.update(deadLetterQueue).set({
-        requeuedAt: new Date().toISOString(),
-        reviewed: true,
-      } as any).where(eq(deadLetterQueue.id, request.params.id)),
-    ]);
+    /** Starts a run and returns at once. Progress arrives as `diagnosis.updated` events. */
+    app.post<DlqParams>(
+      "/dlq/:dlqId/diagnose",
+      {
+        preHandler: requireAccess(db, "dlq", "member"),
+        config: { rateLimit: { max: 20, timeWindow: "1 minute" } },
+      },
+      async (request, reply) => {
+        const run = await diagnosis.start(request.access.projectId, request.params.dlqId, request.user.id);
+        return reply.code(202).send(run);
+      }
+    );
 
-    return { message: "Job requeued successfully" };
-  });
+    app.get<DlqParams>(
+      "/dlq/:dlqId/diagnoses",
+      { preHandler: requireAccess(db, "dlq", "viewer") },
+      async (request) => diagnosis.list(request.params.dlqId)
+    );
 
-  // POST /api/dlq/:id/discard
-  app.post("/dlq/:id/discard", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    await db.update(deadLetterQueue)
-      .set({ reviewed: true } as any)
-      .where(eq(deadLetterQueue.id, request.params.id));
-    return { message: "Marked as discarded" };
-  });
+    app.get<{ Params: { runId: string } }>(
+      "/diagnoses/:runId",
+      { preHandler: requireAccess(db, "run", "viewer") },
+      async (request) => diagnosis.get(request.params.runId)
+    );
 
-  // GET /api/dlq/:id/ai-summary — generate AI failure analysis
-  app.get("/dlq/:id/ai-summary", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const [entry] = await db
-      .select({ dlq: deadLetterQueue, job: jobs })
-      .from(deadLetterQueue)
-      .innerJoin(jobs, eq(deadLetterQueue.jobId, jobs.id))
-      .where(eq(deadLetterQueue.id, request.params.id))
-      .limit(1);
-
-    if (!entry) return reply.code(404).send({ error: "Not Found" });
-
-    // Return cached summary if available
-    if (entry.dlq.ai_summary || entry.dlq.aiSummary) {
-      return { summary: entry.dlq.ai_summary || entry.dlq.aiSummary, cached: true };
-    }
-
-    // Generate AI summary
-    const summary = await aiService.generateFailureSummary({
-      jobName: entry.job.name,
-      payload: entry.job.payload as object,
-      error: entry.dlq.final_error || entry.dlq.finalError || "Unknown error",
-      stack: entry.dlq.final_stack || entry.dlq.finalStack || "",
-      attemptCount: entry.dlq.attempt_count || entry.dlq.attemptCount,
-    });
-
-    // Cache the summary
-    await db.update(deadLetterQueue)
-      .set({ aiSummary: summary } as any)
-      .where(eq(deadLetterQueue.id, request.params.id));
-
-    return { summary, cached: false };
-  });
+    /** Pattern matching without a model. Computed on request and never stored. */
+    app.get<DlqParams>(
+      "/dlq/:dlqId/rule-check",
+      { preHandler: requireAccess(db, "dlq", "viewer") },
+      async (request) => diagnosis.ruleCheck(request.access.projectId, request.params.dlqId)
+    );
+  };
 }

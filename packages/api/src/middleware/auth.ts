@@ -1,56 +1,46 @@
-import { FastifyRequest, FastifyReply } from "fastify";
-import { db } from "../db";
-import { projects, orgMembers } from "../db/schema";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { eq } from "drizzle-orm";
+import { hashApiKey, projects, type Db, type Project } from "@job-scheduler/shared/db";
+import { HttpError } from "../errors";
 
-export interface AuthUser {
+export interface TokenUser {
   id: string;
   email: string;
   name: string;
-  globalRole: string;
 }
 
 declare module "@fastify/jwt" {
   interface FastifyJWT {
-    payload: AuthUser;
-    user: AuthUser;
+    payload: TokenUser;
+    user: TokenUser;
   }
 }
 
-// Verify Bearer JWT token
-export async function authenticate(request: FastifyRequest, reply: FastifyReply) {
+declare module "fastify" {
+  interface FastifyRequest {
+    /** Set by requireApiKey. */
+    apiKeyProject: Project | null;
+  }
+}
+
+/** Any signed-in user. Routes that take a resource ID use requireAccess instead. */
+export async function authenticate(request: FastifyRequest, _reply?: FastifyReply): Promise<void> {
   try {
     await request.jwtVerify();
-  } catch (err) {
-    reply.code(401).send({ error: "Unauthorized", message: "Invalid or expired token" });
+  } catch {
+    throw new HttpError(401, "unauthorized", "Sign in again: the token is missing, invalid or expired");
   }
 }
 
-// Verify project API key (for worker/service auth)
-export async function authenticateApiKey(request: FastifyRequest, reply: FastifyReply) {
-  const apiKey = request.headers["x-api-key"] as string;
-  if (!apiKey) {
-    return reply.code(401).send({ error: "Unauthorized", message: "Missing x-api-key header" });
-  }
-
-  const [project] = await db
-    .select()
-    .from(projects)
-    .where(eq(projects.apiKey, apiKey))
-    .limit(1);
-
-  if (!project) {
-    return reply.code(401).send({ error: "Unauthorized", message: "Invalid API key" });
-  }
-
-  (request as any).project = project;
-}
-
-// Optional auth — allows both JWT and API key
-export async function authenticateOptional(request: FastifyRequest, reply: FastifyReply) {
-  const apiKey = request.headers["x-api-key"] as string;
-  if (apiKey) {
-    return authenticateApiKey(request, reply);
-  }
-  return authenticate(request, reply);
+/** Workers identify themselves with their project's API key. */
+export function requireApiKey(db: Db) {
+  return async (request: FastifyRequest): Promise<void> => {
+    const key = request.headers["x-api-key"];
+    if (typeof key !== "string" || !key) {
+      throw new HttpError(401, "unauthorized", "Missing x-api-key header");
+    }
+    const [project] = await db.select().from(projects).where(eq(projects.apiKeyHash, hashApiKey(key))).limit(1);
+    if (!project) throw new HttpError(401, "unauthorized", "Invalid API key");
+    request.apiKeyProject = project;
+  };
 }

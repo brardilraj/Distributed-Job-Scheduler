@@ -1,105 +1,107 @@
-// @ts-nocheck
-import { FastifyInstance, FastifyRequest } from "fastify";
-import { z } from "zod";
-import { db } from "../db";
-import { scheduledJobs, queues } from "../db/schema";
-import { eq, and } from "drizzle-orm";
-import { authenticate } from "../middleware/auth";
-import cron from "node-cron";
+import type { FastifyInstance } from "fastify";
+import { asc, eq } from "drizzle-orm";
+import { z } from "zod/v4";
+import type { ScheduleSummary } from "@job-scheduler/shared";
+import { queues, scheduledJobs } from "@job-scheduler/shared/db";
+import type { Deps } from "../deps";
+import { notFound } from "../errors";
+import { requireAccess } from "../middleware/access";
+import { parseSchedule } from "../services/cron";
 
-const createScheduleSchema = z.object({
+// No defaults here: this schema is also used for partial updates, where a
+// default would overwrite a field the caller did not send.
+const scheduleFields = z.object({
   name: z.string().min(1).max(200),
-  cronExpression: z.string().refine((e) => cron.validate(e), { message: "Invalid cron expression" }),
-  payload: z.record(z.unknown()).default({}),
-  timezone: z.string().default("UTC"),
-  maxAttempts: z.number().int().min(1).max(20).default(3),
-  enabled: z.boolean().default(true),
+  cronExpression: z.string().min(1).max(100),
+  timezone: z.string().min(1).max(100).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+  maxAttempts: z.number().int().min(1).max(20).optional(),
+  enabled: z.boolean().optional(),
 });
 
-function getNextRunTime(expression: string): Date {
-  // Simple approximation — scheduler calculates exact next run
-  return new Date(Date.now() + 60000);
-}
+type ProjectParams = { Params: { projectId: string } };
+type QueueParams = { Params: { queueId: string } };
+type ScheduleParams = { Params: { scheduleId: string } };
 
-export async function scheduledRoutes(app: FastifyInstance) {
-  // GET /api/queues/:queueId/scheduled
-  app.get("/queues/:queueId/scheduled", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { queueId: string } }>,
-    reply
-  ) => {
-    const schedules = await db
-      .select()
-      .from(scheduledJobs)
-      .where(eq(scheduledJobs.queueId, request.params.queueId));
-    return schedules;
-  });
+export function scheduledRoutes({ db }: Deps) {
+  return async (app: FastifyInstance): Promise<void> => {
+    const find = async (id: string) => {
+      const [schedule] = await db.select().from(scheduledJobs).where(eq(scheduledJobs.id, id));
+      if (!schedule) throw notFound("Schedule");
+      return schedule;
+    };
 
-  // POST /api/queues/:queueId/scheduled
-  app.post("/queues/:queueId/scheduled", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { queueId: string } }>,
-    reply
-  ) => {
-    const body = createScheduleSchema.parse(request.body);
-    const { queueId } = request.params;
+    app.get<ProjectParams>(
+      "/projects/:projectId/scheduled",
+      { preHandler: requireAccess(db, "project", "viewer") },
+      async (request): Promise<ScheduleSummary[]> => {
+        const rows = await db
+          .select({ schedule: scheduledJobs, queueName: queues.name })
+          .from(scheduledJobs)
+          .innerJoin(queues, eq(scheduledJobs.queueId, queues.id))
+          .where(eq(queues.projectId, request.params.projectId))
+          .orderBy(asc(scheduledJobs.name));
+        return rows.map((r) => ({ ...r.schedule, queueName: r.queueName }));
+      }
+    );
 
-    const [queue] = await db.select().from(queues).where(eq(queues.id, queueId)).limit(1);
-    if (!queue) return reply.code(404).send({ error: "Queue not found" });
+    app.post<QueueParams>(
+      "/queues/:queueId/scheduled",
+      { preHandler: requireAccess(db, "queue", "member") },
+      async (request, reply) => {
+        const body = scheduleFields.parse(request.body);
+        const timezone = body.timezone ?? "UTC";
+        const nextRunAt = parseSchedule(body.cronExpression, timezone);
+        const [schedule] = await db
+          .insert(scheduledJobs)
+          .values({ ...body, timezone, nextRunAt, queueId: request.params.queueId })
+          .returning();
+        return reply.code(201).send(schedule);
+      }
+    );
 
-    const [schedule] = await db
-      .insert(scheduledJobs)
-      .values({
-        queueId,
-        name: body.name,
-        cronExpression: body.cronExpression,
-        payload: body.payload as any,
-        timezone: body.timezone,
-        maxAttempts: body.maxAttempts,
-        enabled: body.enabled,
-        nextRunAt: getNextRunTime(body.cronExpression),
-      })
-      .returning();
+    app.put<ScheduleParams>(
+      "/scheduled/:scheduleId",
+      { preHandler: requireAccess(db, "schedule", "member") },
+      async (request) => {
+        const body = scheduleFields.partial().parse(request.body);
+        const current = await find(request.params.scheduleId);
+        const nextRunAt = parseSchedule(body.cronExpression ?? current.cronExpression, body.timezone ?? current.timezone);
+        const [updated] = await db
+          .update(scheduledJobs)
+          .set({ ...body, nextRunAt, updatedAt: new Date() })
+          .where(eq(scheduledJobs.id, current.id))
+          .returning();
+        return updated;
+      }
+    );
 
-    return reply.code(201).send(schedule);
-  });
+    /** Enabling computes a fresh next run, so runs missed while disabled do not fire. */
+    app.post<ScheduleParams>(
+      "/scheduled/:scheduleId/toggle",
+      { preHandler: requireAccess(db, "schedule", "member") },
+      async (request) => {
+        const current = await find(request.params.scheduleId);
+        const [updated] = await db
+          .update(scheduledJobs)
+          .set({
+            enabled: !current.enabled,
+            nextRunAt: parseSchedule(current.cronExpression, current.timezone),
+            updatedAt: new Date(),
+          })
+          .where(eq(scheduledJobs.id, current.id))
+          .returning();
+        return updated;
+      }
+    );
 
-  // PUT /api/scheduled/:id
-  app.put("/scheduled/:id", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const body = createScheduleSchema.partial().parse(request.body);
-    const [updated] = await db
-      .update(scheduledJobs)
-      .set({ ...body, payload: body.payload as any, updatedAt: new Date() })
-      .where(eq(scheduledJobs.id, request.params.id))
-      .returning();
-    if (!updated) return reply.code(404).send({ error: "Not Found" });
-    return updated;
-  });
-
-  // DELETE /api/scheduled/:id
-  app.delete("/scheduled/:id", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    await db.delete(scheduledJobs).where(eq(scheduledJobs.id, request.params.id));
-    return reply.code(204).send();
-  });
-
-  // POST /api/scheduled/:id/toggle
-  app.post("/scheduled/:id/toggle", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const [schedule] = await db.select({ enabled: scheduledJobs.enabled }).from(scheduledJobs).where(eq(scheduledJobs.id, request.params.id)).limit(1);
-    if (!schedule) return reply.code(404).send({ error: "Not Found" });
-
-    const [updated] = await db
-      .update(scheduledJobs)
-      .set({ enabled: !schedule.enabled, updatedAt: new Date() })
-      .where(eq(scheduledJobs.id, request.params.id))
-      .returning();
-
-    return updated;
-  });
+    app.delete<ScheduleParams>(
+      "/scheduled/:scheduleId",
+      { preHandler: requireAccess(db, "schedule", "member") },
+      async (request, reply) => {
+        await db.delete(scheduledJobs).where(eq(scheduledJobs.id, request.params.scheduleId));
+        return reply.code(204).send();
+      }
+    );
+  };
 }
