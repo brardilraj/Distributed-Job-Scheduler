@@ -34,7 +34,7 @@ export class GeminiModel implements ChatModel {
         model: this.name,
         contents: request.messages.map(toContent),
         config: {
-          systemInstruction: request.system,
+          systemInstruction: request.system || undefined,
           abortSignal: request.signal,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           tools: [
