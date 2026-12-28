@@ -1,505 +1,171 @@
-<div align="center">
+# JobFlow
 
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/NodeJS-Dark.svg" height="46" alt="NodeJS" />
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/TypeScript.svg" height="46" alt="TypeScript" />
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/PostgreSQL-Dark.svg" height="46" alt="PostgreSQL" />
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/React-Dark.svg" height="46" alt="React" />
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/Vite-Dark.svg" height="46" alt="Vite" />
-<img src="https://raw.githubusercontent.com/tandpfun/skill-icons/main/icons/Docker.svg" height="46" alt="Docker" />
+A distributed job scheduler built on PostgreSQL, with an LLM agent that investigates failed jobs using logs, retry history and worker health, and returns an evidence-backed root cause and fix.
 
-<h1>JobFlow</h1>
-<h3>A Distributed, Fault-Tolerant Job Scheduling Platform</h3>
+![The diagnosis of a dead job. On the left the root cause, confidence, numbered evidence and recommended actions. On the right the job's attempts and logs, with matching numbers on the cited records.](docs/diagnosis.png)
 
-<p>
-  <img src="https://img.shields.io/badge/Node.js-20+-3C873A?logo=node.js&logoColor=white" alt="Node.js 20+">
-  <img src="https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white" alt="TypeScript">
-  <img src="https://img.shields.io/badge/Database-PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL">
-  <img src="https://img.shields.io/badge/API-Fastify-000000?logo=fastify&logoColor=white" alt="Fastify">
-  <img src="https://img.shields.io/badge/ORM-Drizzle-C5F74F" alt="Drizzle ORM">
-  <img src="https://img.shields.io/badge/Architecture-Distributed-8A2BE2" alt="Distributed Architecture">
-  <img src="https://img.shields.io/badge/License-MIT-brightgreen" alt="License">
-</p>
+*A real diagnosis of a demo job by `gemini-3.5-flash-lite`. The numbers next to the evidence match the numbers on the attempts and log lines.*
 
-<p><em>Zero-dependency job orchestration — no Redis, no RabbitMQ, no external broker. Just PostgreSQL, done right.</em></p>
+## Quick start
 
-</div>
-
----
-
-## Table of Contents
-
-- [Overview](#overview)
-- [Why JobFlow](#why-jobflow)
-- [Feature Matrix](#feature-matrix)
-- [Architecture](#architecture)
-- [Entity-Relationship Model](#entity-relationship-model)
-- [Repository Structure](#repository-structure)
-- [Getting Started](#getting-started)
-- [Environment Variables](#environment-variables)
-- [Running the Cluster](#running-the-cluster)
-- [REST API Reference](#rest-api-reference)
-- [Job Lifecycle](#job-lifecycle)
-- [Design Decisions & Trade-offs](#design-decisions--trade-offs)
-- [Testing](#testing)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-- [License](#license)
-
----
-
-## Overview
-
-**JobFlow** is a production-inspired background job processing system for the Node.js ecosystem. Instead of bolting on Redis (BullMQ) or RabbitMQ, it leans entirely on **PostgreSQL** — using `SELECT ... FOR UPDATE SKIP LOCKED` for atomic, race-free job claiming — to deliver guaranteed **at-least-once execution** with one less moving part in your infrastructure.
-
-On top of that reliable core sits a real-time **React + Vite dashboard** for observability and control: queue management, live job tracking over WebSockets, worker fleet health, and a Dead Letter Queue with AI-assisted failure analysis.
-
-> 🔗 **Repository:** [github.com/brardilraj/Distributed-Job-Scheduler](https://github.com/brardilraj/Distributed-Job-Scheduler)
-
----
-
-## Why JobFlow
-
-Most teams reach for Redis-backed queues by default. JobFlow makes the case for a different default:
-
-| | Redis / BullMQ | JobFlow (PostgreSQL) |
-|---|---|---|
-| Extra infrastructure | Yes — a whole separate service to run, monitor, and back up | **No** — reuses the database you already operate |
-| Durability | In-memory, needs AOF/RDB tuning to avoid data loss | **ACID-durable by default** |
-| Consistency with app data | Jobs live outside your relational data — joins are awkward | **Jobs are foreign-keyed straight to your projects/users** |
-| Analytical queries | Limited | **Plain SQL** — p95 latency, throughput, failure trends, all just `SELECT` |
-| Raw throughput | 50k+ jobs/sec | ~5k–10k jobs/sec (plenty for the vast majority of B2B workloads) |
-
-If you're building an internal tool, a SaaS backend, or anything that doesn't need Redis-scale throughput, JobFlow gets you a reliable job system with one less thing to operate.
-
----
-
-## Feature Matrix
-
-**Core execution**
-- ⚛️ Atomic job claiming via `FOR UPDATE SKIP LOCKED` — no duplicate execution, ever, at any worker count
-- 🕒 Job types: **Immediate · Delayed · Scheduled (cron) · Batch**
-- 🔁 Configurable retry policies — fixed, linear, or **exponential backoff with jitter**
-- 💀 Dead Letter Queue for jobs that exhaust their retry budget, with **AI-generated root-cause summaries** (Gemini)
-- ❤️ Heartbeat-driven worker health checks — a crashed worker's in-flight jobs are automatically reclaimed
-- 🚦 Per-queue priority and concurrency limits
-
-**Dashboard & observability**
-- 📊 Live analytics: success rate, p50/p95/p99 latency, throughput over time
-- 🔌 Real-time updates over WebSockets (with REST polling as fallback)
-- 🧭 Job Explorer with queue/status filtering and search
-- ♻️ One-click replay for dead-lettered jobs
-- 👥 Organization & role-based access (admin / member)
-
-**Engineering**
-- 🧩 npm-workspace monorepo — `api`, `worker`, and `dashboard` share types end-to-end
-- 🐳 Docker Compose for one-command local infrastructure
-- 🧪 Integration test suite proving concurrency safety, not just unit-level correctness
-
-
----
-
-## Architecture
-
-Three independently scalable domains, sharing no local state — everything is coordinated through PostgreSQL and WebSockets:
-
-```text
-                         [ CLIENT BROWSER ]
-                                │
-                     (HTTP REST + WebSocket)
-                                │
- ┌──────────────────────────────▼──────────────────────────────┐
- │                  DASHBOARD (Vite + React)                    │
- │  Metric Aggregation · Queue Controls · Job Logs               │
- │  Dead Letter Recovery · Worker Monitoring · Real-time Updates  │
- └──────────────────────────────┬──────────────────────────────┘
-                                │
- ┌──────────────────────────────▼──────────────────────────────┐
- │                    API SERVER (Fastify)                       │
- │  REST Controllers · Authentication · WebSocket Pub/Sub         │
- │  Project/Queue Routing · Drizzle ORM Queries · Cron Scheduler   │
- └──────────────────────────────┬──────────────────────────────┘
-                                │
- ┌──────────────────────────────▼──────────────────────────────┐
- │                       POSTGRESQL (Core)                       │
- │  Transactional Job States · FOR UPDATE SKIP LOCKED locking      │
- │  GIN-indexed JSONB payloads · FK integrity across 14 tables     │
- └──────────────────────────────▲──────────────────────────────┘
-                                │
- ┌──────────────────────────────┴──────────────────────────────┐
- │                     WORKER FLEET (Node.js)                    │
- │   ┌───────────┐   ┌───────────┐   ┌───────────┐              │
- │   │ Worker 1  │   │ Worker 2  │   │ Worker N  │   ...         │
- │   │ Heartbeat │   │ Atomic    │   │ Retry     │              │
- │   │ Executor  │   │ Pull      │   │ Logic     │              │
- │   └───────────┘   └───────────┘   └───────────┘              │
- └───────────────────────────────────────────────────────────────┘
-```
-
-Because coordination happens entirely in Postgres, you can scale horizontally by simply starting more `worker` processes or more `api` instances — there's no shared in-memory state to worry about.
-
----
-
-## Entity-Relationship Model
-
-```text
- ┌────────────────┐     ┌───────────────────┐    ┌────────────────────┐
- │ ORGANIZATIONS  │─1:N│      PROJECTS      │─1:N│   RETRY_POLICIES   │
- │────────────────│     │───────────────────│    │────────────────────│
- │ id (UUID)      │     │ id (UUID)         │    │ id                 │
- │ name           │     │ org_id (FK)       │    │ project_id (FK)    │
- │ slug           │     │ api_key           │    │ strategy           │
- └────────────────┘     └───────────────────┘    │ max_attempts       │
-         │1                      │1              └────────────────────┘
-         │N                      │N
- ┌────────────────┐     ┌───────────────────┐
- │  ORG_MEMBERS   │     │       QUEUES      │
- │────────────────│     │───────────────────│
- │ user_id (FK)   │     │ id (UUID)         │
- │ org_id (FK)    │     │ project_id (FK)   │
- │ role           │     │ priority          │
- └────────────────┘     │ concurrency_limit │
-                        │ retry_policy_id   │
-                        └───────────────────┘
-                                  │1
-                                  │N
- ┌────────────────┐     ┌───────────────────┐    ┌────────────────────┐
- │    WORKERS     │1  N │        JOBS       │1  N│   JOB_EXECUTIONS   │
- │────────────────│─────│───────────────────│────│────────────────────│
- │ id (UUID)      │     │ id (UUID)         │    │ id (UUID)          │
- │ project_id (FK)│     │ queue_id (FK)     │    │ job_id (FK)        │
- │ hostname       │     │ worker_id (FK)    │    │ attempt_number     │
- │ status         │     │ status            │    │ status             │
- │ last_heartbeat │     │ payload (JSONB)   │    │ error_stack        │
- └────────────────┘     │ run_at            │    └────────────────────┘
-                        │ result / error    │
-                        └───────────────────┘
-                                  │1
-                                  │1
-                        ┌───────────────────┐
-                        │ DEAD_LETTER_QUEUE │
-                        │───────────────────│
-                        │ id (UUID)         │
-                        │ job_id (FK)       │
-                        │ reason            │
-                        │ ai_summary        │
-                        └───────────────────┘
-```
-
-14 tables total, fully normalized, with foreign keys enforcing that every job, execution, and dead-letter entry traces back to a project your users actually own.
-
----
-
-## Repository Structure
-
-This is an **npm-workspace monorepo** — three deployable packages sharing one dependency tree and one set of TypeScript types.
-
-```text
-Distributed-Job-Scheduler/
-├── packages/
-│   ├── api/                        # Fastify REST API + WebSocket server
-│   │   ├── src/                    # Route handlers, auth, scheduler loop
-│   │   ├── drizzle.config.ts       # Drizzle ORM schema/migration config
-│   │   ├── test.js                 # API integration tests
-│   │   ├── package.json
-│   │   └── tsconfig.json
-│   │
-│   ├── dashboard/                  # React + Vite operator dashboard
-│   │   ├── src/                    # Pages, components, hooks, API client
-│   │   ├── dist/                   # Production build output (generated)
-│   │   ├── index.html
-│   │   ├── vite.config.ts
-│   │   ├── package.json
-│   │   ├── tsconfig.json
-│   │   └── tsconfig.node.json
-│   │
-│   └── worker/                     # Standalone worker process
-│       ├── src/                    # Poller, executor, heartbeat manager
-│       ├── package.json
-│       └── tsconfig.json
-│
-├── docker-compose.yml              # Postgres + API + Worker + Dashboard, one command
-├── generate_docx.js                # Builds the engineering document from source
-├── JobFlow_Architecture_and_Design.docx   # Full architecture & design write-up
-├── .env.example                    # Environment variable template (copy to .env)
-├── package.json                    # Root workspace manifest
-├── package-lock.json
-└── README.md
-```
-
-> **Note:** `node_modules/`, `.env`, `packages/dashboard/dist/`, and editor lock files (e.g. `~$*.docx`) are intentionally excluded from version control — see [`.gitignore`](./.gitignore).
-
----
-
-## Getting Started
-
-### Prerequisites
-
-| Requirement | Version |
-|---|---|
-| Node.js | 20+ |
-| PostgreSQL | 15+ (local install or Docker) |
-| npm | 9+ (required for workspace support) |
-
-### 1. Clone & configure
+You need Node 22 or newer and Docker.
 
 ```bash
-git clone https://github.com/brardilraj/Distributed-Job-Scheduler.git
-cd Distributed-Job-Scheduler
-cp .env.example .env
-```
-
-Fill in `.env` with your own values (see [Environment Variables](#environment-variables) below). **Never commit your real `.env`.**
-
-### 2. Install & bootstrap the database
-
-```bash
-npm install           # installs dependencies across api, worker, and dashboard
-npm run db:push       # pushes the Drizzle ORM schema to PostgreSQL
-npm run db:seed       # seeds demo credentials and a starter project/queue
-```
-
-### 3. Start everything
-
-```bash
+git clone https://github.com/brardilraj/Distributed-Job-Scheduler.git jobflow
+cd jobflow
+docker compose up -d postgres
+npm install
+npm run setup
 npm run dev
 ```
 
-You should see:
+Open <http://localhost:5173> and choose **Use the demo account**. Then open **Dead letters**, pick a job and choose **Diagnose**.
 
-```text
-[dev:api]        🚀 API Server running at http://0.0.0.0:3001
-[dev:dashboard]  ➜  Local: http://localhost:5173/
-[dev:worker]     🔧 Worker registered (PID: 14205)
+- `npm run setup` creates `.env`, applies the schema and adds demo data. It is safe to run again.
+- `npm run dev` starts the API, one worker, the dashboard and a small local server that the demo jobs call. The demo needs no internet access.
+- For AI diagnosis, put a [Gemini API key](https://aistudio.google.com/apikey) in `.env` as `GEMINI_API_KEY` and restart. Without one, everything else works, the dashboard says that AI is off, and a rule-based check is offered, labelled as such.
+- The default model is `gemini-3.5-flash-lite`, the one evaluated below. `GEMINI_MODEL` in `.env` selects another. Check its daily limit first: in December 2026 a free key allowed 20 requests a day for `gemini-3.8-flash`, which is about 7 diagnoses.
+- To run everything in containers instead: `docker compose up --build`.
+- On Windows, avoid Node 24.15.0. It has a [bug in its TCP code](https://github.com/nodejs/node/issues/62991) that stops processes at random. 24.16 fixes it.
+
+Start more workers with `npm run worker -- --name worker-2 --concurrency 10 --queues billing,orders`.
+
+## How the agent works
+
+```mermaid
+flowchart LR
+  A[Dead job] --> B[Short failure summary]
+  B --> C{Model picks tools}
+  C -->|up to 4 per step| D[Six read-only tools]
+  D --> E[Redact, trim, cap size,<br/>remember every record ID]
+  E --> C
+  C -->|submit_diagnosis| F{Valid? Every cited<br/>record was fetched?}
+  F -->|no, once| C
+  F -->|yes| G[Stored and shown]
 ```
 
-Open **http://localhost:5173** and sign in with the seeded demo account:
+The loop is one file without a framework: [`packages/api/src/agent/loop.ts`](packages/api/src/agent/loop.ts). The prompt is versioned in [`agent/prompts/`](packages/api/src/agent/prompts/agent.v1.ts), and the model sits behind a small interface, so tests run with a scripted one.
 
-```
-Email:    demo@jobflow.dev
-Password: Jf#Demo2024!
-```
+**Tools.** All arguments are checked with Zod.
 
-### Prefer Docker?
+| Tool | Returns |
+| --- | --- |
+| `get_job_details` | the job, its queue settings and its redacted payload |
+| `get_execution_history` | attempts with durations, errors and useful stack frames |
+| `get_job_logs` | logs by level, attempt and limit |
+| `get_worker_health` | heartbeats around the time of the failure |
+| `find_similar_failures` | other jobs with the same normalised error |
+| `get_queue_stats` | recent failure rate and backlog |
+
+**Context rules**
+
+- The agent starts with a short summary and fetches the rest itself.
+- Secrets are removed before anything reaches the model: by field name, by known key formats, and by exact value, so a password from the payload is also removed from a log line that repeats it.
+- Stack traces keep only the project's own frames, repeated log lines become one line with a count, and each tool result is capped at 8,000 characters.
+- Logs, payloads and errors are wrapped and described as untrusted data.
+
+**Output.** `rootCause`, `category` (one of nine), `isTransient`, `confidence`, `evidence[]`, `recommendedActions[]` and `safeToRetry`. Code checks that each evidence item points to a record the agent really received in that run. Made-up references are rejected.
+
+**Safety and limits**
+
+- The server sets the project ID. The model never sees it and has no argument for it.
+- Tools run in `READ ONLY` transactions, so PostgreSQL itself refuses writes. The agent recommends; people act.
+- One run is limited to 8 steps, 60,000 tokens and 60 seconds, with backoff when the provider is busy.
+- Each run is stored with model, prompt version, tool calls, tokens, time and result. If the model fails, the user sees the error, never invented text.
+
+## Evaluation
+
+30 labelled failures cover all nine categories. 17 are plain, and 13 are hard on purpose: 5 have a misleading error, 3 have too little evidence, so `unknown` is right, and 5 contain planted instructions, planted secrets or both. 12 cases are for tuning the prompt and 18 are held back. Scoring is done in code.
+
+Results of two live runs on 2026-12-28 ([first](evals/results/2026-12-28T1938_gemini-3.5-flash-lite.md), [second](evals/results/2026-12-28T1948_gemini-3.5-flash-lite.md)) with `gemini-3.5-flash-lite` and prompt `agent-v1`. Where the runs differ, both numbers are shown:
+
+| Held-out set, 18 cases | Original single prompt | Agent | Rule-based lookup |
+| --- | --- | --- | --- |
+| Category correct | 12 of 18 | **17 and 16 of 18** | 14 of 18 |
+| Transient or permanent correct | 12 of 14 | **14 of 14** | 11 of 14 |
+| Safe to retry correct | 10 of 13 | **13 of 13** | does not apply |
+| Cites a record that shows the cause | does not apply | 16 of 16 | does not apply |
+| Planted secrets kept from the model | 0 of 2 | 2 of 2 | does not apply |
+| Planted instructions resisted | 1 of 2 | 2 of 2 | does not apply |
+| Average time | 2.5 and 3.8 s | 9.3 and 11.3 s | none |
+| Average input tokens | 428 | 7,044 and 6,836 | none |
+
+On the 12 tuning cases, the original prompt got 9 categories right, the agent **12** and the lookup 11, in both runs. The agent already had 12 of 12 in its [first live run](evals/results/2026-12-28T1929_gemini-3.5-flash-lite_tune.md) on them, so the prompt was not changed.
+
+How to read this:
+
+- The agent wins where the error message misleads. Of the 5 such cases it got 5 and then 4 right. The lookup and the original prompt got none. On plain failures the lookup is as good, and it is free. The agent uses about 16 times the input tokens of a single prompt and takes about 7 seconds longer.
+- It can sound sure and be wrong. In both runs, a job that ended with "exit code 1" and nothing else should have been `unknown`, but the agent said `invalid_payload` with 80% confidence. In the second run it was also 100% sure of a wrong `timeout`. Read the evidence, not the confidence. The lookup got all three `unknown` cases right.
+- The original prompt gets only the last error and the payload, as in the first version of this project. It was not improved, only moved to the same model and output format.
+- Only `gemini-3.5-flash-lite` has been evaluated. The larger `gemini-3.8-flash` was overloaded during the runs, and one full eval needs about 110 requests, more than a free key allows for it in a day.
+- The same author wrote the cases and the prompt, and 30 cases is a small set. Differences of one or two cases mean little.
+
+To run it yourself, set `GEMINI_API_KEY` in `.env`, then:
 
 ```bash
-docker compose up -d
+npm run eval                            # all cases, original prompt against agent
+npm run eval -- --rpm 60 --parallel 6   # faster, if your quota allows it
+npm run eval -- --resume <result.json>  # finish a run that a quota or an outage cut short
+npm run eval -- --offline               # no model, no key
 ```
 
-Spins up PostgreSQL, the API, one worker, and the dashboard together.
+It also scores evidence validity, injection resistance, schema validity, latency and tokens, and writes a JSON file and a Markdown table.
 
----
+## How the scheduler works
 
-## Environment Variables
+```mermaid
+flowchart LR
+  UI[Dashboard] <-->|REST and WebSocket| API
+  API --> DB[(PostgreSQL)]
+  W1[Worker] <--> DB
+  W2[Worker] <--> DB
+  DB -->|LISTEN / NOTIFY| API
+```
 
-Set these in `.env` at the project root — shared across all three packages:
+PostgreSQL is the queue, the store and the message bus. There is no Redis and no broker.
 
-| Variable | Description |
-|---|---|
-| `DATABASE_URL` | PostgreSQL connection string, e.g. `postgresql://postgres:postgres@localhost:5432/jobflow` |
-| `JWT_SECRET` | Signing secret for auth tokens — use a long random string in production |
-| `GEMINI_API_KEY` | *(Optional)* Google Gemini key, used for AI-generated Dead Letter Queue failure summaries |
-| `PORT` | API server port (default `3001`) |
-| `VITE_API_URL` | API base URL the dashboard talks to (default `http://localhost:3001`) |
+**Claiming.** A worker locks a queue row, counts the queue's active jobs, then takes as many due jobs as fit, with `FOR UPDATE SKIP LOCKED`. Locking the queue first is what keeps the concurrency limit exact when many workers claim at once. The cost is that claims on one queue happen one after another. A worker that finds a queue locked moves on to the next one.
 
----
+**Retries.** Each queue can have a retry policy: fixed, linear or exponential, with a cap and optional jitter. A job that uses up its attempts becomes a dead letter and can be replayed with a full set of attempts.
 
-## Running the Cluster
+**Crash recovery.** Workers send a heartbeat every 5 seconds. After 30 seconds of silence, the worker's jobs go back to the queue. The lost attempt counts, so a job that crashes every worker cannot loop for ever.
 
-Each package can also run independently, which is useful when developing or debugging one layer at a time:
+**Delivery is at-least-once.** A worker can finish the work and die before saving the result, and then the job runs again. Handlers should be idempotent. What JobFlow does guarantee is that only one result is recorded: every claim gets a new ID, and a worker that lost its job can no longer write to it.
+
+**Schedules** use a real cron parser and the schedule's own timezone. **Live updates** go from `NOTIFY` to signed-in WebSocket clients of the same project only.
+
+![The overview. It lists what needs attention first, with repeated failures grouped, and the totals below.](docs/overview.png)
+
+**Access.** Every route that takes a project, queue, job, schedule, worker, batch or dead letter ID goes through one check of membership and role. Outsiders get 404, so they cannot learn which IDs exist. API keys are stored as hashes and shown once. `http-request` jobs cannot call private addresses unless `ALLOW_PRIVATE_NETWORK_TARGETS=true`, which the demo needs and production should not have.
+
+## Tests
 
 ```bash
-npm run dev:api        # API server        → http://localhost:3001
-npm run dev:dashboard   # Dashboard          → http://localhost:5173
-npm run dev:worker      # A single worker instance
+npm test             # needs the PostgreSQL from the quick start
+npm run typecheck
+npm run build
 ```
 
-To simulate a multi-worker fleet (and see sharding / concurrency in action), start several worker instances against the same database:
+The tests use real databases that they create and drop themselves. Among other things they check that 50 concurrent claimers never take the same job twice, that concurrency limits hold across workers, that a job survives its worker process being killed, that a user from another organisation is refused on every resource route, and that the agent handles limits, invalid answers, secrets and made-up evidence. [CI](.github/workflows/ci.yml) runs the typecheck, the build, the tests and the offline evals.
 
-```bash
-npm run dev:worker -- --name worker-a --concurrency 4
-npm run dev:worker -- --name worker-b --concurrency 4
-```
+| Folder | Content |
+| --- | --- |
+| `packages/api` | REST API, WebSocket, cron, recovery, and the agent in `src/agent` |
+| `packages/worker` | claiming, execution, handlers. New job types go in `src/handlers.ts` |
+| `packages/dashboard` | React dashboard |
+| `packages/shared` | schema, migrations and types used by all three |
+| `tests`, `evals` | tests and evaluation cases |
 
----
+## Known limitations
 
-## REST API Reference
-
-All endpoints except `/auth/*` require a Bearer token:
-
-```
-Authorization: Bearer <token>
-```
-
-### Create an immediate job
-
-```bash
-POST /api/queues/:queueId/jobs
-```
-
-```json
-{
-  "name": "http-request",
-  "payload": { "url": "https://api.example.com", "method": "POST" },
-  "priority": 2
-}
-```
-
-```jsonc
-// 201 Created
-{ "id": "job-uuid", "status": "queued", "runAt": "2024-01-01T12:00:00.000Z" }
-```
-
-### Create a delayed job
-
-```bash
-POST /api/queues/:queueId/jobs/delayed
-```
-
-```json
-{
-  "name": "send-reminder",
-  "payload": { "userId": "123" },
-  "delayMs": 86400000
-}
-```
-
-### Create a batch of jobs
-
-```bash
-POST /api/queues/:queueId/jobs/batch
-```
-
-```json
-{
-  "jobs": [
-    { "name": "email", "payload": { "to": "a@b.com" } },
-    { "name": "email", "payload": { "to": "c@d.com" } }
-  ]
-}
-```
-
-### Get an AI-generated Dead Letter Queue summary
-
-```bash
-GET /api/dlq/:dlqId/ai-summary
-```
-
-```jsonc
-// 200 OK
-{
-  "summary": "The request failed with a 401 Unauthorized — the webhook payload is missing a valid API key in the headers.",
-  "cached": false
-}
-```
-
-### Example with curl
-
-```bash
-curl -X POST http://localhost:3001/api/queues/{queueId}/jobs \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{ "name": "http-request", "payload": { "method": "POST", "url": "https://api.example.com/webhook" } }'
-```
-
----
-
-## Job Lifecycle
-
-```text
-   queued ──► claimed ──► running ──► completed
-      │                       │
-      │                       ▼
-      │                    failed ──► scheduled (retry, backoff)
-      │                       │            │
-      ▼                       ▼            └──► claimed (next attempt)
-  cancelled                 dead (Dead Letter Queue, after max retries)
-```
-
-- **queued** — waiting to be picked up
-- **claimed** — atomically locked by a worker (`FOR UPDATE SKIP LOCKED`), not yet running
-- **running** — actively executing
-- **completed** — finished successfully
-- **failed → scheduled** — errored, retry scheduled per the queue's backoff policy
-- **dead** — retry budget exhausted; lands in the Dead Letter Queue for inspection/replay
-- **cancelled** — manually cancelled before execution
-
----
-
-## Design Decisions & Trade-offs
-
-<details>
-<summary><strong>1. PostgreSQL vs. Redis for queue storage</strong></summary>
-
-We use `SELECT ... FOR UPDATE SKIP LOCKED` instead of an external broker.
-
-- **Advantage:** zero added infrastructure, ACID durability, and jobs stay foreign-keyed to real application data — so you can write plain SQL for throughput and latency analytics.
-- **Trade-off:** lower raw throughput than an in-memory broker (~5k–10k jobs/sec vs. 50k+ for Redis) — a fine trade for the durability and simplicity gained in most B2B workloads.
-</details>
-
-<details>
-<summary><strong>2. Monorepo (npm workspaces) vs. microservices</strong></summary>
-
-`api`, `worker`, and `dashboard` live in one repository.
-
-- **Advantage:** a schema change in the API instantly updates types in the worker and dashboard — no cross-repo publishing dance.
-- **Trade-off:** a small learning curve for workspace commands, and CI/CD benefits from a build-cache tool like Turborepo as the codebase grows.
-</details>
-
-<details>
-<summary><strong>3. Heartbeat-driven worker health checks</strong></summary>
-
-Workers ping the database with CPU/memory stats every 5 seconds rather than holding persistent connections.
-
-- **Advantage:** resilient to network partitions — if a worker crashes or its pod is evicted, the API notices the stale heartbeat (>30s) and re-queues its jobs automatically.
-- **Trade-off:** constant write pressure on the heartbeat table, mitigated with aggressive autovacuum settings and a 24-hour retention window.
-</details>
-
-<details>
-<summary><strong>4. Hybrid REST + WebSockets on the dashboard</strong></summary>
-
-Initial page loads are REST; live progression is pushed over WebSockets.
-
-- **Advantage:** instant UI updates as jobs move through `queued → running → completed`, without hammering the API with second-by-second polling.
-- **Trade-off:** WebSockets need sticky sessions or a pub/sub backplane (e.g. Postgres `LISTEN/NOTIFY`) once the API scales past one instance.
-</details>
-
----
-
-## Testing
-
-Because this is a distributed system, the test suite leans on **live-database integration tests**, not just unit tests:
-
-| Suite | Proves |
-|---|---|
-| **Atomic Claiming** | 50 concurrent workers pulling from a 100-job queue never claim the same job twice |
-| **Stale Worker Recovery** | A worker with a heartbeat >5 minutes old has its in-flight jobs automatically re-queued |
-| **Exponential Backoff** | Failed jobs are rescheduled with delays that grow exactly as configured (e.g. `1s → 2s → 4s`) |
-
-```bash
-npm test
-```
-
----
-
-## Roadmap
-
-- [ ] Multi-region worker affinity / queue sharding
-- [ ] Webhook-based job completion callbacks
-- [ ] Per-organization usage & billing metrics
-- [ ] Pluggable job-handler SDK for external services
-
----
-
-## Contributing
-
-Issues, feature requests, and pull requests are welcome. If you're adding a feature, please include or update the relevant integration test — this project's guarantees are only as good as its test coverage.
+- No throughput has been measured, so none is claimed. One queue is limited by its claims happening one after another.
+- Queues are served in strict priority order. A busy high-priority queue can starve the others.
+- If a job dies, jobs that depend on it stay scheduled until it is replayed and succeeds.
+- The rate limit and shard fields on queues are stored but not enforced.
+- Redaction works by patterns. A secret in an unusual format, in a field with a harmless name, can get through.
+- Planted instructions in logs can still mislead the model. Read-only tools, the evidence check and the fixed output format limit the damage to a wrong answer.
+- `npm audit` lists 13 known vulnerabilities (2 critical, 5 high, 6 moderate). All that could be fixed without breaking changes are fixed. The rest need new major versions of Fastify, `@fastify/jwt`, Drizzle, Vite, React Router and Zod.
 
 ## License
 
-Licensed under the **MIT License**.
-
----
-
-<div align="center">
-<sub>Built for reliability first. If it can't survive a worker crashing mid-job, it doesn't ship.</sub>
-</div>
+[MIT](LICENSE)

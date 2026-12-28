@@ -1,125 +1,92 @@
-import { Line } from "react-chartjs-2";
-import {
-  Chart as ChartJS,
-  CategoryScale, LinearScale, PointElement, LineElement,
-  Title, Tooltip, Legend, Filler
-} from "chart.js";
+import { useMemo } from "react";
+import { BarElement, CategoryScale, Chart, LinearScale, Tooltip, type ChartOptions } from "chart.js";
+import { Bar } from "react-chartjs-2";
+import type { Jsonify, ThroughputPoint } from "@job-scheduler/shared";
+import { count } from "../lib/format";
+import { useTheme } from "../lib/theme";
 
-ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend, Filler);
+Chart.register(BarElement, CategoryScale, LinearScale, Tooltip);
 
-interface ThroughputChartProps {
-  data: Array<{ hour: string; completed: number; failed: number }>;
-  title?: string;
+/** Longer windows are shown per day. Hundreds of hourly bars cannot be read. */
+const HOURLY_UP_TO = 72;
+
+function group(points: Jsonify<ThroughputPoint>[]) {
+  if (points.length <= HOURLY_UP_TO) {
+    return points.map((p) => ({ ...p, label: new Date(p.hour).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) }));
+  }
+  const days = new Map<string, { label: string; completed: number; failed: number }>();
+  for (const p of points) {
+    const label = new Date(p.hour).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+    const day = days.get(label) ?? { label, completed: 0, failed: 0 };
+    day.completed += p.completed;
+    day.failed += p.failed;
+    days.set(label, day);
+  }
+  return [...days.values()];
 }
 
-export default function ThroughputChart({ data, title = "Job Throughput" }: ThroughputChartProps) {
-  const labels = data.map((d) => {
-    const date = new Date(d.hour);
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  });
+/** Finished jobs over time. Failures carry the colour, successes stay grey. */
+export function ThroughputChart({ points }: { points: Jsonify<ThroughputPoint>[] }) {
+  const { theme } = useTheme();
+  const rows = useMemo(() => group(points), [points]);
+  const unit = points.length <= HOURLY_UP_TO ? "hour" : "day";
 
-  const chartData = {
-    labels,
-    datasets: [
-      {
-        label: "Completed",
-        data: data.map((d) => Number(d.completed)),
-        borderColor: "#059669",
-        backgroundColor: "rgba(5, 150, 105, 0.08)",
-        fill: true,
-        tension: 0.4,
-        pointRadius: 3,
-        pointHoverRadius: 5,
-        borderWidth: 2,
+  const { data, options } = useMemo(() => {
+    // Chart.js draws on a canvas, so the tokens have to be read. `theme` is a dependency for that.
+    const style = getComputedStyle(document.documentElement);
+    const token = (name: string) => style.getPropertyValue(name).trim();
+    const font = { family: token("--sans"), size: 12 };
+    const bars = { maxBarThickness: 24, borderColor: token("--bg"), borderSkipped: false as const, borderWidth: { top: 1, bottom: 1 }, borderRadius: 2 };
+    const chartOptions: ChartOptions<"bar"> = {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        x: { stacked: true, grid: { display: false }, border: { color: token("--line-strong") }, ticks: { font, color: token("--ink-3"), maxRotation: 0, autoSkipPadding: 24 } },
+        y: { stacked: true, beginAtZero: true, border: { display: false }, grid: { color: token("--line") }, ticks: { font, color: token("--ink-3"), precision: 0, maxTicksLimit: 5 } },
       },
-      {
-        label: "Failed",
-        data: data.map((d) => Number(d.failed)),
-        borderColor: "#DC2626",
-        backgroundColor: "rgba(220, 38, 38, 0.06)",
-        fill: true,
-        tension: 0.4,
-        pointRadius: 3,
-        pointHoverRadius: 5,
-        borderWidth: 2,
-      },
-    ],
-  };
-
-  const options = {
-    responsive: true,
-    maintainAspectRatio: false,
-    interaction: { mode: "index" as const, intersect: false },
-    plugins: {
-      legend: {
-        labels: {
-          color: "#64748B",
-          font: { family: "'Plus Jakarta Sans', sans-serif", size: 12, weight: "600" as any },
-          boxWidth: 10,
-          boxHeight: 2,
-          padding: 16,
+      plugins: {
+        tooltip: {
+          backgroundColor: token("--ink"), titleColor: token("--bg"), bodyColor: token("--bg"), titleFont: font, bodyFont: font,
+          cornerRadius: 3, padding: 8, boxWidth: 8, boxHeight: 8,
         },
       },
-      tooltip: {
-        backgroundColor: "#0F172A",
-        borderColor: "rgba(255,255,255,0.08)",
-        borderWidth: 1,
-        titleColor: "#F1F5F9",
-        bodyColor: "#94A3B8",
-        padding: 12,
-        cornerRadius: 10,
-        titleFont: { family: "'Plus Jakarta Sans', sans-serif", size: 13, weight: "700" as any },
-        bodyFont: { family: "'Plus Jakarta Sans', sans-serif", size: 12 },
+    };
+    return {
+      data: {
+        labels: rows.map((r) => r.label),
+        datasets: [
+          { label: "Failed", data: rows.map((r) => r.failed), backgroundColor: token("--chart-bad"), ...bars },
+          { label: "Completed", data: rows.map((r) => r.completed), backgroundColor: token("--chart-ok"), ...bars },
+        ],
       },
-    },
-    scales: {
-      x: {
-        grid: { color: "#F1F5F9", drawBorder: false },
-        ticks: { color: "#94A3B8", font: { size: 11, family: "'Plus Jakarta Sans', sans-serif" } },
-        border: { display: false },
-      },
-      y: {
-        grid: { color: "#F1F5F9", drawBorder: false },
-        ticks: { color: "#94A3B8", font: { size: 11, family: "'Plus Jakarta Sans', sans-serif" } },
-        border: { display: false },
-        beginAtZero: true,
-      },
-    },
-  };
-
-  const containerStyle: React.CSSProperties = {
-    background: "var(--bg-card)",
-    border: "1px solid var(--border-subtle)",
-    borderRadius: "var(--radius-lg)",
-    padding: "var(--space-6)",
-    boxShadow: "var(--shadow-sm)",
-  };
-
-  const IcoChart = () => (
-    <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M2 13l4-4 3 3 4-5 3 3" /><path d="M2 16h14" />
-    </svg>
-  );
-
-  if (data.length === 0) {
-    return (
-      <div style={containerStyle}>
-        <div style={{ fontSize: "var(--text-base)", fontWeight: 700, marginBottom: "var(--space-5)", color: "var(--text-primary)", letterSpacing: "-0.01em" }}>{title}</div>
-        <div className="empty-state" style={{ padding: "var(--space-12)" }}>
-          <div className="empty-state-icon"><IcoChart /></div>
-          <div className="empty-title">No throughput data yet</div>
-          <div className="empty-desc">Data will appear once jobs start processing</div>
-        </div>
-      </div>
-    );
-  }
+      options: chartOptions,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, theme]);
 
   return (
-    <div style={containerStyle}>
-      <div style={{ fontSize: "var(--text-base)", fontWeight: 700, marginBottom: "var(--space-5)", color: "var(--text-primary)", letterSpacing: "-0.01em" }}>{title}</div>
-      <div style={{ height: "240px" }}>
-        <Line data={chartData} options={options} />
-      </div>
-    </div>
+    <figure className="chart">
+      <ul className="legend">
+        <li><i className="is-completed" /> Completed</li>
+        <li><i className="is-failed" /> Failed</li>
+        <li className="muted">per {unit}</li>
+      </ul>
+      <div className="chart-canvas" aria-hidden="true"><Bar data={data} options={options} /></div>
+      <details className="more">
+        <summary>Show as a table</summary>
+        <div className="scroll" tabIndex={0} role="region" aria-label={`Finished jobs per ${unit}`}>
+          <table className="plain-table">
+            <thead><tr><th scope="col">{unit === "hour" ? "Hour" : "Day"}</th><th scope="col" className="num">Completed</th><th scope="col" className="num">Failed</th></tr></thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i}><th scope="row">{r.label}</th><td className="num">{count(r.completed)}</td><td className="num">{count(r.failed)}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </figure>
   );
 }

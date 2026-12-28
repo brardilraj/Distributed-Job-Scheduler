@@ -1,63 +1,82 @@
-// @ts-nocheck
-import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
-import { sql } from "drizzle-orm";
-import pino from "pino";
+import { and, eq, lt, notInArray, sql } from "drizzle-orm";
+import type { Logger } from "pino";
+import { jobs, recoverJobs, workerHeartbeats, workers, type Db } from "@job-scheduler/shared/db";
+import type { Executor } from "./executor";
 
-const log = pino({ name: "heartbeat" });
+interface HeartbeatOptions {
+  db: Db;
+  workerId: string;
+  executor: Executor;
+  concurrency: number;
+  staleTimeoutMs: number;
+  log: Logger;
+}
 
-const connectionString = process.env.DATABASE_URL!;
-const queryClient = postgres(connectionString, { max: 2 });
-const db = drizzle(queryClient);
+export class Heartbeat {
+  private timer: NodeJS.Timeout | null = null;
+  private lastCpu = process.cpuUsage();
+  private lastAt = process.hrtime.bigint();
+  draining = false;
 
-export class HeartbeatService {
-  private intervalId: NodeJS.Timeout | null = null;
-  private workerId: string;
-  private getStats: () => { currentJobs: number; status: string };
+  constructor(private readonly options: HeartbeatOptions) {}
 
-  constructor(workerId: string, getStats: () => { currentJobs: number; status: string }) {
-    this.workerId = workerId;
-    this.getStats = getStats;
-  }
-
-  start(intervalMs: number = 5000): void {
-    log.info({ workerId: this.workerId, intervalMs }, "Heartbeat started");
-
-    this.intervalId = setInterval(async () => {
-      try {
-        await this.sendHeartbeat();
-      } catch (err) {
-        log.error({ err }, "Heartbeat failed");
-      }
+  start(intervalMs: number): void {
+    this.timer = setInterval(() => {
+      this.beat().catch((err) => this.options.log.error({ err }, "Heartbeat failed"));
     }, intervalMs);
   }
 
   stop(): void {
-    if (this.intervalId) {
-      clearInterval(this.intervalId);
-      this.intervalId = null;
-    }
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
   }
 
-  private async sendHeartbeat(): Promise<void> {
-    const stats = this.getStats();
-    const memUsage = process.memoryUsage();
-    const memoryMb = memUsage.heapUsed / 1024 / 1024;
+  async beat(): Promise<void> {
+    const { db, workerId, executor, concurrency } = this.options;
+    const currentJobs = executor.activeCount;
+    await db
+      .update(workers)
+      .set({
+        lastHeartbeat: sql`now()`,
+        currentJobs,
+        status: this.draining ? "draining" : currentJobs >= concurrency ? "busy" : "idle",
+      })
+      .where(eq(workers.id, workerId));
+    await db.insert(workerHeartbeats).values({
+      workerId,
+      currentJobs,
+      memoryMb: Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10,
+      cpuPercent: this.cpuPercent(),
+    });
+    await this.releaseOrphans();
+  }
 
-    await db.execute(sql`
-      UPDATE workers
-      SET
-        last_heartbeat = NOW(),
-        current_jobs = ${stats.currentJobs},
-        status = ${stats.status}
-      WHERE id = ${this.workerId}
-    `);
+  /**
+   * Hands back jobs that the database says we hold but that we are not running.
+   * That happens when the database failed in the middle of a claim or a save.
+   * Our heartbeat is healthy, so the API would never recover them.
+   */
+  private async releaseOrphans(): Promise<void> {
+    const { db, workerId, executor, staleTimeoutMs, log } = this.options;
+    const active = executor.activeJobIds;
+    const { requeued, dead } = await recoverJobs(
+      db,
+      and(
+        eq(jobs.workerId, workerId),
+        lt(jobs.claimedAt, sql`now() - make_interval(secs => ${staleTimeoutMs / 1000})`),
+        active.length > 0 ? notInArray(jobs.id, active) : undefined
+      )!,
+      "The worker lost track of this job after a database error."
+    );
+    if (requeued.length + dead.length > 0) log.warn({ requeued, dead }, "Released jobs this worker was not running");
+  }
 
-    await db.execute(sql`
-      INSERT INTO worker_heartbeats (worker_id, current_jobs, memory_mb, recorded_at)
-      VALUES (${this.workerId}, ${stats.currentJobs}, ${memoryMb.toFixed(2)}, NOW())
-    `);
-
-    log.debug({ currentJobs: stats.currentJobs, memoryMb: memoryMb.toFixed(1) }, "Heartbeat sent");
+  private cpuPercent(): number {
+    const cpu = process.cpuUsage(this.lastCpu);
+    const now = process.hrtime.bigint();
+    const elapsedUs = Number(now - this.lastAt) / 1000;
+    this.lastCpu = process.cpuUsage();
+    this.lastAt = now;
+    return elapsedUs > 0 ? Math.round(((cpu.user + cpu.system) / elapsedUs) * 1000) / 10 : 0;
   }
 }

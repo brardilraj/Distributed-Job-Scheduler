@@ -1,209 +1,182 @@
-// @ts-nocheck
-import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
-import { z } from "zod";
-import { db } from "../db";
-import { queues, retryPolicies, jobs } from "../db/schema";
-import { eq, sql, and, count } from "drizzle-orm";
-import { authenticate } from "../middleware/auth";
+import type { FastifyInstance } from "fastify";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { z } from "zod/v4";
+import type { QueueSummary } from "@job-scheduler/shared";
+import { notify, queues, retryPolicies, type Db } from "@job-scheduler/shared/db";
+import type { Deps } from "../deps";
+import { badRequest, notFound } from "../errors";
+import { requireAccess } from "../middleware/access";
+import { countJobsByQueue, countsFor } from "../services/stats";
+import { windowQuery } from "./query";
 
-const createQueueSchema = z.object({
-  name: z.string().min(1).max(100).regex(/^[a-z0-9_-]+$/),
-  description: z.string().max(500).optional(),
-  priority: z.number().int().min(1).max(10).default(5),
-  concurrencyLimit: z.number().int().min(1).max(1000).default(10),
-  rateLimitCount: z.number().int().min(1).optional(),
-  rateLimitWindowMs: z.number().int().min(1000).optional(),
-  retryPolicyId: z.string().uuid().optional(),
-  shardKey: z.string().optional(),
-  deadLetterQueueEnabled: z.boolean().default(true),
+const queueFields = z.object({
+  name: z.string().min(1).max(100).regex(/^[a-z0-9_-]+$/, "use lower case letters, digits, hyphens and underscores"),
+  description: z.string().max(500).nullable().optional(),
+  priority: z.number().int().min(1).max(10).optional(),
+  concurrencyLimit: z.number().int().min(1).max(1000).optional(),
+  retryPolicyId: z.string().uuid().nullable().optional(),
+  deadLetterQueueEnabled: z.boolean().optional(),
 });
 
-const updateQueueSchema = createQueueSchema.partial();
+const retryPolicyBody = z
+  .object({
+    name: z.string().min(1).max(100),
+    strategy: z.enum(["fixed", "linear", "exponential"]),
+    maxAttempts: z.number().int().min(1).max(20).default(3),
+    initialDelayMs: z.number().int().min(100).max(3_600_000).default(1000),
+    maxDelayMs: z.number().int().min(100).max(3_600_000).default(60_000),
+    multiplier: z.number().min(1).max(10).default(2),
+    jitter: z.boolean().default(true),
+  })
+  .refine((p) => p.maxDelayMs >= p.initialDelayMs, { message: "must be at least initialDelayMs", path: ["maxDelayMs"] });
 
-export async function queuesRoutes(app: FastifyInstance) {
-  // GET /api/projects/:projectId/queues
-  app.get("/projects/:projectId/queues", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { projectId: string }; Querystring: { page?: string; limit?: string } }>,
-    reply
-  ) => {
-    const { projectId } = request.params;
-    const page = parseInt(request.query.page ?? "1");
-    const limit = Math.min(parseInt(request.query.limit ?? "20"), 100);
-    const offset = (page - 1) * limit;
+type ProjectParams = { Params: { projectId: string } };
+type QueueParams = { Params: { queueId: string } };
 
-    const queueList = await db
-      .select({
-        id: queues.id,
-        name: queues.name,
-        description: queues.description,
-        priority: queues.priority,
-        concurrencyLimit: queues.concurrencyLimit,
-        paused: queues.paused,
-        shardKey: queues.shardKey,
-        createdAt: queues.createdAt,
-      })
-      .from(queues)
-      .where(eq(queues.projectId, projectId))
-      .limit(limit)
-      .offset(offset);
+async function checkPolicy(db: Db, projectId: string, policyId: string | null | undefined): Promise<void> {
+  if (!policyId) return;
+  const [policy] = await db
+    .select({ id: retryPolicies.id })
+    .from(retryPolicies)
+    .where(and(eq(retryPolicies.id, policyId), eq(retryPolicies.projectId, projectId)));
+  if (!policy) throw badRequest("retryPolicyId is not a policy of this project");
+}
 
-    // Enrich with job counts
-    const enriched = await Promise.all(
-      queueList.map(async (q) => {
-        const [stats] = await db
-          .select({
-            total: count(),
-            queued: sql<number>`count(*) filter (where status = 'queued')`,
-            running: sql<number>`count(*) filter (where status = 'running')`,
-            completed: sql<number>`count(*) filter (where status = 'completed')`,
-            failed: sql<number>`count(*) filter (where status = 'failed')`,
-            dead: sql<number>`count(*) filter (where status = 'dead')`,
-          })
-          .from(jobs)
-          .where(eq(jobs.queueId, q.id));
+export function queuesRoutes({ db }: Deps) {
+  return async (app: FastifyInstance): Promise<void> => {
+    const list = async (projectId: string, queueId?: string): Promise<QueueSummary[]> => {
+      const [rows, counts] = await Promise.all([
+        db
+          .select({ queue: queues, retryPolicy: retryPolicies })
+          .from(queues)
+          .leftJoin(retryPolicies, eq(queues.retryPolicyId, retryPolicies.id))
+          .where(and(eq(queues.projectId, projectId), queueId ? eq(queues.id, queueId) : undefined))
+          .orderBy(asc(queues.priority), asc(queues.name)),
+        countJobsByQueue(db, projectId),
+      ]);
+      return rows.map((r) => ({ ...r.queue, retryPolicy: r.retryPolicy, stats: countsFor(counts, r.queue.id) }));
+    };
 
-        return { ...q, stats };
-      })
+    app.get<ProjectParams>(
+      "/projects/:projectId/queues",
+      { preHandler: requireAccess(db, "project", "viewer") },
+      async (request) => list(request.params.projectId)
     );
 
-    return { data: enriched, page, limit };
-  });
+    app.post<ProjectParams>(
+      "/projects/:projectId/queues",
+      { preHandler: requireAccess(db, "project", "admin") },
+      async (request, reply) => {
+        const body = queueFields.parse(request.body);
+        const { projectId } = request.params;
+        await checkPolicy(db, projectId, body.retryPolicyId);
+        const [queue] = await db.insert(queues).values({ ...body, projectId }).returning();
+        await notify(db, { type: "queue.updated", projectId, queueId: queue!.id });
+        return reply.code(201).send(queue);
+      }
+    );
 
-  // POST /api/projects/:projectId/queues
-  app.post("/projects/:projectId/queues", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { projectId: string } }>,
-    reply
-  ) => {
-    const body = createQueueSchema.parse(request.body);
-    const [queue] = await db
-      .insert(queues)
-      .values({ ...body, projectId: request.params.projectId })
-      .returning();
-    return reply.code(201).send(queue);
-  });
+    app.get<QueueParams>(
+      "/queues/:queueId",
+      { preHandler: requireAccess(db, "queue", "viewer") },
+      async (request) => {
+        const [queue] = await list(request.access.projectId, request.params.queueId);
+        if (!queue) throw notFound("Queue");
+        return queue;
+      }
+    );
 
-  // GET /api/queues/:id
-  app.get("/queues/:id", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const [queue] = await db
-      .select()
-      .from(queues)
-      .where(eq(queues.id, request.params.id))
-      .limit(1);
-    if (!queue) return reply.code(404).send({ error: "Not Found" });
+    app.put<QueueParams>(
+      "/queues/:queueId",
+      { preHandler: requireAccess(db, "queue", "admin") },
+      async (request) => {
+        const body = queueFields.partial().parse(request.body);
+        const { projectId } = request.access;
+        await checkPolicy(db, projectId, body.retryPolicyId);
+        const [queue] = await db
+          .update(queues)
+          .set({ ...body, updatedAt: new Date() })
+          .where(eq(queues.id, request.params.queueId))
+          .returning();
+        if (!queue) throw notFound("Queue");
+        await notify(db, { type: "queue.updated", projectId, queueId: queue.id });
+        return queue;
+      }
+    );
 
-    const [stats] = await db
-      .select({
-        total: count(),
-        queued: sql<number>`count(*) filter (where status = 'queued')`,
-        scheduled: sql<number>`count(*) filter (where status = 'scheduled')`,
-        running: sql<number>`count(*) filter (where status = 'running')`,
-        completed: sql<number>`count(*) filter (where status = 'completed')`,
-        failed: sql<number>`count(*) filter (where status = 'failed')`,
-        dead: sql<number>`count(*) filter (where status = 'dead')`,
-        cancelled: sql<number>`count(*) filter (where status = 'cancelled')`,
-      })
-      .from(jobs)
-      .where(eq(jobs.queueId, request.params.id));
+    /** Deletes the queue and everything in it. */
+    app.delete<QueueParams>(
+      "/queues/:queueId",
+      { preHandler: requireAccess(db, "queue", "admin") },
+      async (request, reply) => {
+        const { queueId } = request.params;
+        await db.transaction(async (tx) => {
+          // Logs point at executions without a cascade, so they have to go first.
+          await tx.execute(sql`DELETE FROM job_logs USING jobs WHERE job_logs.job_id = jobs.id AND jobs.queue_id = ${queueId}`);
+          await tx.delete(queues).where(eq(queues.id, queueId));
+          await notify(tx, { type: "queue.updated", projectId: request.access.projectId, queueId });
+        });
+        return reply.code(204).send();
+      }
+    );
 
-    return { ...queue, stats };
-  });
+    for (const [action, paused] of [["pause", true], ["resume", false]] as const) {
+      app.post<QueueParams>(
+        `/queues/:queueId/${action}`,
+        { preHandler: requireAccess(db, "queue", "member") },
+        async (request) => {
+          const { queueId } = request.params;
+          await db.update(queues).set({ paused, updatedAt: new Date() }).where(eq(queues.id, queueId));
+          await notify(db, { type: "queue.updated", projectId: request.access.projectId, queueId });
+          return { paused };
+        }
+      );
+    }
 
-  // PUT /api/queues/:id
-  app.put("/queues/:id", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    const body = updateQueueSchema.parse(request.body);
-    const [updated] = await db
-      .update(queues)
-      .set({ ...body, updatedAt: new Date() })
-      .where(eq(queues.id, request.params.id))
-      .returning();
-    if (!updated) return reply.code(404).send({ error: "Not Found" });
-    return updated;
-  });
+    app.get<QueueParams>(
+      "/queues/:queueId/stats",
+      { preHandler: requireAccess(db, "queue", "viewer") },
+      async (request) => {
+        const { window } = windowQuery.parse(request.query);
+        const since = sql`now() - make_interval(hours => ${window})`;
+        const [row] = await db.execute<Record<string, number | null>>(sql`
+          SELECT count(*) FILTER (WHERE status = 'completed' AND completed_at > ${since})::int AS completed,
+                 count(*) FILTER (WHERE status IN ('failed', 'dead') AND failed_at > ${since})::int AS failed,
+                 count(*) FILTER (WHERE status = 'queued')::int AS waiting,
+                 count(*) FILTER (WHERE status IN ('claimed', 'running'))::int AS active,
+                 (avg(elapsed_ms) FILTER (WHERE status = 'completed' AND completed_at > ${since}))::float AS "avgMs",
+                 (percentile_cont(0.5) WITHIN GROUP (ORDER BY elapsed_ms)
+                   FILTER (WHERE status = 'completed' AND completed_at > ${since}))::float AS "p50Ms",
+                 (percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms)
+                   FILTER (WHERE status = 'completed' AND completed_at > ${since}))::float AS "p95Ms"
+          FROM jobs WHERE queue_id = ${request.params.queueId}
+        `);
+        return { windowHours: window, ...row };
+      }
+    );
 
-  // DELETE /api/queues/:id
-  app.delete("/queues/:id", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    await db.delete(queues).where(eq(queues.id, request.params.id));
-    return reply.code(204).send();
-  });
+    app.get<ProjectParams>(
+      "/projects/:projectId/retry-policies",
+      { preHandler: requireAccess(db, "project", "viewer") },
+      async (request) =>
+        db
+          .select()
+          .from(retryPolicies)
+          .where(eq(retryPolicies.projectId, request.params.projectId))
+          .orderBy(asc(retryPolicies.name))
+    );
 
-  // POST /api/queues/:id/pause
-  app.post("/queues/:id/pause", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    await db.update(queues).set({ paused: true, updatedAt: new Date() }).where(eq(queues.id, request.params.id));
-    return { message: "Queue paused" };
-  });
-
-  // POST /api/queues/:id/resume
-  app.post("/queues/:id/resume", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply
-  ) => {
-    await db.update(queues).set({ paused: false, updatedAt: new Date() }).where(eq(queues.id, request.params.id));
-    return { message: "Queue resumed" };
-  });
-
-  // GET /api/queues/:id/stats — throughput metrics
-  app.get("/queues/:id/stats", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { id: string }; Querystring: { window?: string } }>,
-    reply
-  ) => {
-    const windowHours = parseInt(request.query.window ?? "24");
-    const windowInterval = `${windowHours} hours`;
-
-    const [throughput] = await db.execute(sql`
-      SELECT
-        count(*) filter (where status = 'completed' and completed_at > now() - interval ${windowInterval}) as completed_last_window,
-        count(*) filter (where status = 'failed' and failed_at > now() - interval ${windowInterval}) as failed_last_window,
-        avg(elapsed_ms) filter (where status = 'completed' and elapsed_ms is not null) as avg_duration_ms,
-        percentile_cont(0.5) within group (order by elapsed_ms) filter (where status = 'completed') as p50_ms,
-        percentile_cont(0.95) within group (order by elapsed_ms) filter (where status = 'completed') as p95_ms,
-        percentile_cont(0.99) within group (order by elapsed_ms) filter (where status = 'completed') as p99_ms
-      FROM jobs
-      WHERE queue_id = ${request.params.id}
-    `);
-
-    return throughput;
-  });
-
-  // GET /api/projects/:projectId/retry-policies
-  app.get("/projects/:projectId/retry-policies", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { projectId: string } }>,
-    reply
-  ) => {
-    const policies = await db.select().from(retryPolicies).where(eq(retryPolicies.projectId, request.params.projectId));
-    return policies;
-  });
-
-  // POST /api/projects/:projectId/retry-policies
-  app.post("/projects/:projectId/retry-policies", { preHandler: authenticate }, async (
-    request: FastifyRequest<{ Params: { projectId: string } }>,
-    reply
-  ) => {
-    const schema = z.object({
-      name: z.string().min(1),
-      strategy: z.enum(["fixed", "linear", "exponential"]),
-      maxAttempts: z.number().int().min(1).max(20).default(3),
-      initialDelayMs: z.number().int().min(100).default(1000),
-      maxDelayMs: z.number().int().max(3600000).default(60000),
-      multiplier: z.number().min(1).max(10).default(2),
-      jitter: z.boolean().default(true),
-    });
-    const body = schema.parse(request.body);
-    const [policy] = await db
-      .insert(retryPolicies)
-      .values({ ...body, projectId: request.params.projectId })
-      .returning();
-    return reply.code(201).send(policy);
-  });
+    app.post<ProjectParams>(
+      "/projects/:projectId/retry-policies",
+      { preHandler: requireAccess(db, "project", "admin") },
+      async (request, reply) => {
+        const body = retryPolicyBody.parse(request.body);
+        const [policy] = await db
+          .insert(retryPolicies)
+          .values({ ...body, projectId: request.params.projectId })
+          .returning();
+        return reply.code(201).send(policy);
+      }
+    );
+  };
 }

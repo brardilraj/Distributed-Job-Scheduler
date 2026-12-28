@@ -2,27 +2,37 @@
   "name": "distributed-job-scheduler",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
   "workspaces": [
+    "packages/shared",
     "packages/api",
     "packages/worker",
     "packages/dashboard"
   ],
   "scripts": {
+    "setup": "npm run build:shared && npm run setup --workspace=packages/api",
+    "dev": "npm run build:shared && concurrently --kill-others-on-fail -n api,worker,target,web -c blue,green,gray,magenta \"npm:dev:api\" \"npm:dev:worker\" \"npm:dev:target\" \"npm:dev:dashboard\"",
     "dev:api": "npm run dev --workspace=packages/api",
     "dev:worker": "npm run dev --workspace=packages/worker",
+    "dev:target": "npm run mock-target --workspace=packages/worker",
     "dev:dashboard": "npm run dev --workspace=packages/dashboard",
-    "dev": "concurrently \"npm:dev:api\" \"npm:dev:worker\" \"npm:dev:dashboard\"",
-    "db:push": "npm run db:push --workspace=packages/api",
-    "db:migrate": "npm run db:migrate --workspace=packages/api",
-    "db:seed": "npm run db:seed --workspace=packages/api",
-    "worker": "npm run dev --workspace=packages/worker",
+    "worker": "npm run build:shared && npm run start:src --workspace=packages/worker --",
+    "db:generate": "npm run db:generate --workspace=packages/shared",
+    "db:migrate": "npm run build:shared && npm run db:migrate --workspace=packages/api",
+    "db:seed": "npm run build:shared && npm run db:seed --workspace=packages/api",
+    "build:shared": "npm run build --workspace=packages/shared",
     "build": "npm run build --workspaces",
-    "install:all": "npm install"
+    "typecheck": "npm run build:shared && npm run typecheck --workspaces && tsc -p tests && tsc -p evals",
+    "test": "npm run build:shared && node --import tsx tests/run.ts",
+    "eval": "npm run build:shared && node --import tsx evals/run.ts"
   },
   "devDependencies": {
-    "concurrently": "^8.2.2"
-  },
-  "dependencies": {
-    "docx": "^9.7.1"
+    "@types/node": "^22.5.0",
+    "concurrently": "^8.2.2",
+    "tsx": "^4.19.1",
+    "typescript": "^5.5.4"
   }
 }
