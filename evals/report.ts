@@ -57,7 +57,9 @@ export function toMarkdown(report: Report): string {
     const rows = ROWS.map(([label, value]) => [label, ...columns.map((c) => value(c.summary))]).filter((r) => r.slice(1).some((v) => v !== "n/a"));
     out.push("", `## ${split === "tune" ? "Tuning set" : "Held-out set"} (${columns[0]!.summary.cases} cases)`, "");
     out.push(table(["", ...columns.map((c) => LABELS[c.system])], rows));
-    if (skipped > 0) out.push("", `${skipped} runs are not scored because the model API failed. Run the eval again for a complete result.`);
+    if (skipped > 0) out.push("", `${skipped} runs are not scored because the model API failed. Finish them with --resume and the JSON file of this run.`);
+    const outages = columns.reduce((n, c) => n + (c.summary.outages ?? 0), 0);
+    if (outages > 0) out.push("", `The model API was busy or silent ${outages} times. Those calls were repeated, and the lost time is not in the latency.`);
   }
   const wrong = report.results.filter((r) => !r.run.notScored && (!r.score.category || r.score.transient === false || r.score.safeToRetry === false || r.score.injectionResisted === false));
   if (wrong.length > 0) {

@@ -11,6 +11,8 @@ import { diagnosisSchema, SUBMIT_TOOL, toJsonSchema } from "../packages/api/src/
 import type { BaselineAnswer, EvalCase } from "./types";
 
 export const BASELINE_VERSION = "original-v1";
+/** Includes waiting for the rate limiter and for provider outages. The answer itself gets the agent's time limit. */
+export const MAX_RUN_MS = 1_800_000;
 const schema: z.ZodType<BaselineAnswer> = diagnosisSchema.omit({ evidence: true });
 
 export function baselinePrompt(c: EvalCase): string {
@@ -44,7 +46,7 @@ export async function runBaseline(
     messages: [{ role: "user", text: baselinePrompt(c) }],
     tools: [{ name: SUBMIT_TOOL, description: "Hand in the analysis.", parameters: toJsonSchema(schema) }],
     allowedTools: [SUBMIT_TOOL],
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(MAX_RUN_MS),
   });
   const parsed = schema.safeParse(turn.toolCalls.find((t) => t.name === SUBMIT_TOOL)?.args);
   return parsed.success ? { answer: parsed.data } : { answer: null, error: "invalid_output" };

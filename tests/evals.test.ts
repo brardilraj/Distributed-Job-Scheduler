@@ -6,7 +6,8 @@ import { buildReport, runEvals } from "../evals/run";
 import { summarise } from "../evals/score";
 import { toMarkdown } from "../evals/report";
 import type { BaselineAnswer, EvalCase } from "../evals/types";
-import type { ChatModel, ModelRequest, ToolCall } from "../packages/api/src/agent/model";
+import { RateLimiter, RecordingModel } from "../evals/recordingModel";
+import { ModelError, type ChatModel, type ModelRequest, type ToolCall } from "../packages/api/src/agent/model";
 import { testDatabase, type TestDatabase } from "./helpers/database";
 import { call } from "./helpers/scriptedModel";
 
@@ -106,4 +107,56 @@ test("no secret in any case reaches the model, even when the agent calls every t
   const markdown = toMarkdown(buildReport(results, { date: "2026-01-01T00:00:00Z", mode: "offline", model: null, split: "all" }));
   assert.match(markdown, /no model was called/);
   assert.match(markdown, /\| Category correct \| n\/a \| n\/a \|/, "prompts without answers get no score");
+});
+
+test("a busy provider is asked again, and the lost time is not the model's latency", async () => {
+  const request: ModelRequest = { system: "", messages: [], tools: [], allowedTools: [], signal: AbortSignal.timeout(5000) };
+  const failing = (times: number, error: ModelError) => {
+    let calls = 0;
+    const inner: ChatModel = {
+      name: "busy",
+      generate: async () => {
+        if (++calls <= times) throw error;
+        return { text: "", toolCalls: [], usage: { inputTokens: 1, outputTokens: 1 }, raw: null };
+      },
+    };
+    return { recorder: new RecordingModel(inner, new RateLimiter(Infinity), 20), calls: () => calls };
+  };
+
+  const busy = failing(2, new ModelError("model_unavailable", "busy", true));
+  await busy.recorder.generate(request);
+  assert.equal(busy.recorder.outages, 2);
+  assert.equal(busy.recorder.turns.length, 1);
+  assert.ok(busy.recorder.waitedMs >= 55, `${busy.recorder.waitedMs} ms`); // 20 + 40, timers may fire a little early
+
+  const wrongKey = failing(9, new ModelError("model_auth", "rejected", false));
+  await assert.rejects(wrongKey.recorder.generate(request), /rejected/);
+  assert.equal(wrongKey.calls(), 1);
+
+  const noQuota = failing(9, new ModelError("rate_limited", "daily quota", true, 3_600_000));
+  await assert.rejects(noQuota.recorder.generate(request), /daily quota/);
+  assert.equal(noQuota.calls(), 1, "waiting an hour would not finish the eval");
+});
+
+test("an eval that ran out of quota can be finished without repeating what is done", async () => {
+  const cases = CASES.slice(0, 4);
+  const perfect = fakeModel((c) => answerFor(c));
+  let left = 5;
+  const limited: ChatModel = {
+    name: "fake",
+    generate: async (request) => {
+      if (left-- <= 0) throw new ModelError("rate_limited", "daily quota", true, 3_600_000);
+      return perfect.generate(request);
+    },
+  };
+  const options = { cases, requestsPerMinute: Infinity, parallel: 1 };
+  const first = await runEvals(t.db, { ...options, model: limited });
+  const missing = first.filter((r) => r.run.notScored);
+  assert.ok(missing.length > 0 && missing.length < 8, `${missing.length} runs are missing`);
+
+  const repeated: string[] = [];
+  const second = await runEvals(t.db, { ...options, model: perfect, done: first, onResult: (run) => repeated.push(`${run.caseId} ${run.system}`) });
+  assert.deepEqual(repeated.sort(), missing.map((r) => `${r.run.caseId} ${r.run.system}`).sort());
+  assert.equal(second.length, 12);
+  assert.ok(second.every((r) => !r.run.notScored && r.score.category || r.run.system === "rules"));
 });

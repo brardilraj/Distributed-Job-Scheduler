@@ -19,6 +19,8 @@ export interface CaseRun {
   sent?: string;
   toolCalls?: number;
   modelCalls?: number;
+  /** Model calls that had to be repeated because the provider was busy. */
+  outages?: number;
   inputTokens?: number;
   outputTokens?: number;
   latencyMs?: number;
@@ -71,6 +73,7 @@ export interface Rate {
 export interface Summary {
   cases: number;
   notScored: number;
+  outages: number;
   category: Rate;
   transient: Rate;
   safeToRetry: Rate;
@@ -101,6 +104,7 @@ export function summarise(results: { run: CaseRun; score: CaseScore }[]): Summar
   return {
     cases: results.length,
     notScored: results.length - scored.length,
+    outages: results.reduce((n, r) => n + (r.run.outages ?? 0), 0),
     category: rate((r) => r.score.category),
     transient: rate((r) => r.score.transient),
     safeToRetry: rate((r) => r.score.safeToRetry),
