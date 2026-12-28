@@ -10,6 +10,7 @@ import {
   workerHeartbeats,
   workers,
   type Db,
+  type DbOrTx,
 } from "@job-scheduler/shared/db";
 import { capResult, collapseLogs, relativeTime, trimStack } from "./context";
 import type { EvidenceLedger } from "./evidence";
@@ -25,6 +26,9 @@ export interface ToolContext {
   redactor: Redactor;
 }
 
+/** What a tool gets: the same context, inside a read-only transaction. */
+type QueryContext = Omit<ToolContext, "db"> & { db: DbOrTx };
+
 interface ToolOutput {
   data: Record<string, unknown>;
   /** One line for the timeline in the dashboard. */
@@ -34,7 +38,7 @@ interface ToolOutput {
 interface Tool<S extends z.ZodType = z.ZodType> {
   description: string;
   schema: S;
-  run: (args: z.infer<S>, ctx: ToolContext) => Promise<ToolOutput>;
+  run: (args: z.infer<S>, ctx: QueryContext) => Promise<ToolOutput>;
 }
 
 /** A mistake by the model, such as a wrong reference. It is told and can continue. */
@@ -51,7 +55,7 @@ const jobRef = z
  * Resolves the optional job argument. Only jobs that an earlier result returned
  * are accepted, and those all came from queries limited to this project.
  */
-function targetJob(ref: string | undefined, ctx: ToolContext): string {
+function targetJob(ref: string | undefined, ctx: QueryContext): string {
   if (!ref) return ctx.failure.job.id;
   const record = ctx.ledger.lookup(ref);
   if (record?.type !== "job") throw new ToolInputError(`"${ref}" is not a job reference from an earlier result`);
@@ -59,7 +63,7 @@ function targetJob(ref: string | undefined, ctx: ToolContext): string {
 }
 
 /** Condition that every job query carries. */
-const inProject = (ctx: ToolContext) => eq(queues.projectId, ctx.failure.projectId);
+const inProject = (ctx: QueryContext) => eq(queues.projectId, ctx.failure.projectId);
 
 export const TOOLS: Record<string, Tool> = {
   get_job_details: tool({
@@ -384,6 +388,7 @@ export interface ToolRun {
 /**
  * The only way a tool result reaches the model. Validation, redaction, the size
  * limit and evidence tracking all happen here, so a new tool cannot skip them.
+ * PostgreSQL enforces that tools only read: the transaction is READ ONLY.
  */
 export async function runTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolRun> {
   const definition = Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
@@ -396,7 +401,9 @@ export async function runTool(name: string, args: Record<string, unknown>, ctx: 
     return reject(`Invalid arguments: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`.trim()).join("; ")}`);
   }
   try {
-    const { data, summary } = await definition.run(parsed.data, ctx);
+    const { data, summary } = await ctx.db.transaction((tx) => definition.run(parsed.data, { ...ctx, db: tx }), {
+      accessMode: "read only",
+    });
     const safe = capResult(ctx.redactor.deep(data));
     ctx.ledger.markSeen(JSON.stringify(safe));
     return { ok: true, summary: ctx.redactor.text(summary), response: { untrusted_data: safe } };
