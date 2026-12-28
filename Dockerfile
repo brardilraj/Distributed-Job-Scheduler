@@ -22,6 +22,8 @@ COPY --from=build /app/packages/worker packages/worker
 USER node
 
 FROM runtime AS api
+# Inside a container, other containers have to reach it. Compose does not publish the port.
+ENV API_HOST=0.0.0.0
 EXPOSE 3001
 CMD ["node", "packages/api/dist/index.js"]
 

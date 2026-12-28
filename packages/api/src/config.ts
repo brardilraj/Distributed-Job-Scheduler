@@ -24,7 +24,7 @@ export function loadConfig(): ApiConfig {
   return {
     databaseUrl: requireEnv("DATABASE_URL"),
     port: intEnv("API_PORT", 3001),
-    host: process.env.API_HOST || "0.0.0.0",
+    host: process.env.API_HOST || "127.0.0.1",
     corsOrigins: (process.env.CORS_ORIGIN || "http://localhost:5173").split(",").map((o) => o.trim()),
     jwtSecret,
     jwtExpiresIn: process.env.JWT_EXPIRES_IN || "7d",
