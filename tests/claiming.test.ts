@@ -93,3 +93,19 @@ test("claims follow queue priority, then job priority, and skip paused queues an
   for (let i = 0; i < 5; i++) order.push(...(await claimJobs(t.db, { workerId, projectId, queueNames: null, slots: 1 })));
   assert.deepEqual(order.map((j) => j.id), [first.id, high.id, low.id]);
 });
+
+test("a claim does not overwrite a cancel that is still being committed", async () => {
+  const { projectId } = await createTenant(t.db);
+  const queue = await createQueue(t.db, projectId);
+  const job = await addJob(t.db, queue.id);
+  const workerId = await createWorker(t.db, projectId);
+  let claim!: Promise<ClaimedJob[]>;
+  await t.db.transaction(async (tx) => {
+    await tx.update(jobs).set({ status: "cancelled" }).where(eq(jobs.id, job.id));
+    claim = claimJobs(t.db, { workerId, projectId, queueNames: null, slots: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 200)); // the claim runs while the row is locked
+  });
+  assert.deepEqual(await claim, []);
+  const [row] = await t.db.select().from(jobs).where(eq(jobs.id, job.id));
+  assert.equal(row!.status, "cancelled");
+});

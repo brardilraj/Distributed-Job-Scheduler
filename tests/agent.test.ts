@@ -169,6 +169,30 @@ test("a real ID the agent never fetched does not count as evidence", async () =>
   assert.equal(result.errorCode, "invalid_output");
 });
 
+test("a record that was cut from a long result cannot be cited", async () => {
+  const words = ["alpha", "bravo", "carbon", "delta", "ember", "fossil", "garnet", "harbor"];
+  const dead = await createDeadJob(tenant.projectId, {
+    attempts: 1,
+    // Different texts, so they are not folded into one line, and too long to fit.
+    logs: words.flatMap((a) => words.map((b) => ["info", `${a} ${b} ${"x".repeat(400)}`] as [LogLevel, string])),
+  });
+  const rows = await t.db.select().from(jobLogs).where(eq(jobLogs.jobId, dead.jobId));
+  const ref = (id: string) => `log_${id.replace(/-/g, "").slice(0, 8)}`;
+  let cut = "";
+  const model = new ScriptedModel([
+    calls(call("get_job_logs", { limit: 100 })),
+    (request) => {
+      const received = new Set(refsIn(request, "log"));
+      cut = rows.map((r) => ref(r.id)).find((r) => !received.has(r))!;
+      assert.ok(received.size > 0 && cut, "some lines were sent and some were cut");
+      return { toolCalls: [call("submit_diagnosis", diagnosis([cut]))] };
+    },
+  ]);
+  const result = await run(dead.dlqId, model);
+  assert.ok(result.status === "failed" && result.errorCode === "invalid_output");
+  assert.ok(result.errorMessage.includes(cut));
+});
+
 test("invalid output is rejected: wrong category, out-of-range confidence, missing evidence, no tool call", async () => {
   const dead = await createDeadJob(tenant.projectId);
   const attempt = async (step: ReturnType<typeof submit>, expected: RegExp) => {
