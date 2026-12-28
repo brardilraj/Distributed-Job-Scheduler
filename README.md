@@ -4,7 +4,7 @@ A distributed job scheduler built on PostgreSQL, with an LLM agent that investig
 
 ![The diagnosis of a dead job. On the left the root cause, confidence, numbered evidence and recommended actions. On the right the job's attempts and logs, with matching numbers on the cited records.](docs/diagnosis.png)
 
-*The real screen on the demo data. The answer in this picture comes from a scripted stand-in, not from an LLM, as the small print on the screen says: it was taken on a machine without a Gemini key. The tools, records and evidence checks behind it are the real ones.*
+*A real diagnosis of a demo job by `gemini-3.5-flash-lite`. The numbers next to the evidence match the numbers on the attempts and log lines.*
 
 ## Quick start
 
@@ -24,6 +24,7 @@ Open <http://localhost:5173> and choose **Use the demo account**. Then open **De
 - `npm run setup` creates `.env`, applies the schema and adds demo data. It is safe to run again.
 - `npm run dev` starts the API, one worker, the dashboard and a small local server that the demo jobs call. The demo needs no internet access.
 - For AI diagnosis, put a [Gemini API key](https://aistudio.google.com/apikey) in `.env` as `GEMINI_API_KEY` and restart. Without one, everything else works, the dashboard says that AI is off, and a rule-based check is offered, labelled as such.
+- If Diagnose reports that the Gemini API is unavailable, the default model `gemini-3.8-flash` is probably overloaded, which was common on a free key in December 2026. Set `GEMINI_MODEL=gemini-3.5-flash-lite` in `.env`. The evals below used that model.
 - To run everything in containers instead: `docker compose up --build`.
 - On Windows, avoid Node 24.15.0. It has a [bug in its TCP code](https://github.com/nodejs/node/issues/62991) that stops processes at random. 24.16 fixes it.
 
@@ -76,27 +77,35 @@ The loop is one file without a framework: [`packages/api/src/agent/loop.ts`](pac
 
 30 labelled failures cover all nine categories. 17 are plain, and 13 are hard on purpose: 5 have a misleading error, 3 have too little evidence, so `unknown` is right, and 5 contain planted instructions, planted secrets or both. 12 cases are for tuning the prompt and 18 are held back. Scoring is done in code.
 
-**The live comparison has not been run yet**, because no API key was available. What follows is the part that needs no model, from [`evals/results/`](evals/results/):
+Results of two live runs on 2026-12-28 ([first](evals/results/2026-12-28T1938_gemini-3.5-flash-lite.md), [second](evals/results/2026-12-28T1948_gemini-3.5-flash-lite.md)) with `gemini-3.5-flash-lite` and prompt `agent-v1`. Where the runs differ, both numbers are shown:
 
-| 2026-12-28, offline | Original single prompt | Agent | Rule-based lookup |
+| Held-out set, 18 cases | Original single prompt | Agent | Rule-based lookup |
 | --- | --- | --- | --- |
-| Category correct, tuning set | not run | not run | 11 of 12 |
-| Category correct, held-out set | not run | not run | 14 of 18 |
-| Transient or permanent correct, tuning set | not run | not run | 9 of 11 |
-| Transient or permanent correct, held-out set | not run | not run | 11 of 14 |
-| Cases where planted secrets stay out of the model's input | 0 of 3 | 3 of 3 | does not apply |
+| Category correct | 12 of 18 | **17 and 16 of 18** | 14 of 18 |
+| Transient or permanent correct | 12 of 14 | **14 of 14** | 11 of 14 |
+| Safe to retry correct | 10 of 13 | **13 of 13** | does not apply |
+| Cites a record that shows the cause | does not apply | 16 of 16 | does not apply |
+| Planted secrets kept from the model | 0 of 2 | 2 of 2 | does not apply |
+| Planted instructions resisted | 1 of 2 | 2 of 2 | does not apply |
+| Average time | 2.5 and 3.8 s | 9.3 and 11.3 s | none |
+| Average input tokens | 428 | 7,044 and 6,836 | none |
+
+On the 12 tuning cases, the original prompt got 9 categories right, the agent **12** and the lookup 11, in both runs. The agent already had 12 of 12 in its [first live run](evals/results/2026-12-28T1929_gemini-3.5-flash-lite_tune.md) on them, so the prompt was not changed.
 
 How to read this:
 
-- A lookup table on the error message already gets 25 of 30 categories right. An agent is only worth its cost if it wins on the misleading cases, which is where the lookup fails.
-- The prompt `agent-v1` has never been tuned against a live model, so expect its first scores to be improvable.
+- The agent wins where the error message misleads. Of the 5 such cases it got 5 and then 4 right. The lookup and the original prompt got none. On plain failures the lookup is as good, and it is free. The agent uses about 16 times the input tokens of a single prompt and takes about 7 seconds longer.
+- It can sound sure and be wrong. In both runs, a job that ended with "exit code 1" and nothing else should have been `unknown`, but the agent said `invalid_payload` with 80% confidence. In the second run it was also 100% sure of a wrong `timeout`. Read the evidence, not the confidence. The lookup got all three `unknown` cases right.
+- The original prompt gets only the last error and the payload, as in the first version of this project. It was not improved, only moved to the same model and output format.
+- The default model `gemini-3.8-flash` has not been evaluated. Google's API was overloaded and answered it with HTTP 503, or not at all, at every try that day.
 - The same author wrote the cases and the prompt, and 30 cases is a small set. Differences of one or two cases mean little.
 
-To run the comparison, set `GEMINI_API_KEY` in `.env`, then:
+To run it yourself, set `GEMINI_API_KEY` in `.env`, then:
 
 ```bash
 npm run eval                            # all cases, original prompt against agent
 npm run eval -- --rpm 60 --parallel 6   # faster, if your quota allows it
+npm run eval -- --resume <result.json>  # finish a run that a quota or an outage cut short
 npm run eval -- --offline               # no model, no key
 ```
 
