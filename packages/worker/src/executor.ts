@@ -1,233 +1,290 @@
-// @ts-nocheck
-import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
-import { sql, eq, inArray } from "drizzle-orm";
-import pino from "pino";
-import { v4 as uuidv4 } from "uuid";
-import { getHandler } from "./handlers";
-import { calculateDelay, DEFAULT_RETRY_POLICY } from "./retry";
+import { and, eq, sql } from "drizzle-orm";
+import type { Logger } from "pino";
+import {
+  calculateDelay,
+  DEFAULT_RETRY_POLICY,
+  errorSignature,
+  type JobFlowEventType,
+  type LogLevel,
+} from "@job-scheduler/shared";
+import {
+  deadLetterQueue,
+  jobExecutions,
+  jobLogs,
+  jobs,
+  notify,
+  queues,
+  retryPolicies,
+  updateBatchProgress,
+  type Db,
+  type DbOrTx,
+} from "@job-scheduler/shared/db";
+import type { ClaimedJob } from "./claim";
+import type { HandlerRegistry } from "./handlers";
 
-const log = pino({ name: "executor" });
+interface ExecutorOptions {
+  db: Db;
+  workerId: string;
+  projectId: string;
+  handlers: HandlerRegistry;
+  log: Logger;
+}
 
-// Shared DB connection for worker
-const connectionString = process.env.DATABASE_URL!;
-const queryClient = postgres(connectionString, { max: 5 });
-const db = drizzle(queryClient);
+type Outcome = { ok: true; data: unknown } | { ok: false; error: Error };
 
-// Import schema types inline (avoids cross-package import complexity)
-type Job = {
-  id: string;
-  queue_id: string;
-  name: string;
-  payload: Record<string, unknown>;
-  status: string;
-  attempt_count: number;
-  max_attempts: number;
-  run_at: Date;
-  batch_id: string | null;
-  depends_on: string[];
-};
+/** Waits between attempts to save a result while the database is unreachable. */
+const SAVE_RETRY_DELAYS_MS = [200, 500, 1000, 2000, 5000];
 
 export class Executor {
-  private activeJobs: Map<string, Promise<void>> = new Map();
-  private workerId: string;
+  private readonly active = new Map<string, Promise<void>>();
 
-  constructor(workerId: string) {
-    this.workerId = workerId;
-  }
-
-  /** Execute a job — full lifecycle from claimed → completed/failed */
-  async execute(job: Job): Promise<void> {
-    const executionId = uuidv4();
-    const startTime = Date.now();
-
-    log.info({ jobId: job.id, name: job.name, attempt: (job.attempt_count || 0) + 1 }, "Executing job");
-
-    // Mark as running + create execution record
-    await db.execute(sql`
-      UPDATE jobs SET status = 'running', started_at = NOW(), attempt_count = attempt_count + 1, updated_at = NOW()
-      WHERE id = ${job.id}
-    `);
-
-    await db.execute(sql`
-      INSERT INTO job_executions (id, job_id, worker_id, attempt_number, status, started_at)
-      VALUES (${executionId}, ${job.id}, ${this.workerId}, ${(job.attempt_count || 0) + 1}, 'running', NOW())
-    `);
-
-    // Log start
-    await this.addLog(job.id, executionId, "info", `Job started (attempt ${(job.attempt_count || 0) + 1}/${job.max_attempts})`);
-
-    try {
-      // Get and run the handler
-      const handler = getHandler(job.name);
-      const result = await handler(job.payload, job.id);
-
-      const elapsedMs = Date.now() - startTime;
-
-      if (!result.success) {
-        throw new Error((result as any).error ?? "Job handler returned failure");
-      }
-
-      // Mark completed
-      await db.execute(sql`
-        UPDATE jobs SET
-          status = 'completed',
-          completed_at = NOW(),
-          result = ${JSON.stringify(result.data)}::jsonb,
-          elapsed_ms = ${elapsedMs},
-          updated_at = NOW()
-        WHERE id = ${job.id}
-      `);
-
-      await db.execute(sql`
-        UPDATE job_executions SET
-          status = 'completed',
-          completed_at = NOW(),
-          duration_ms = ${elapsedMs},
-          result = ${JSON.stringify(result.data)}::jsonb
-        WHERE id = ${executionId}
-      `);
-
-      await this.addLog(job.id, executionId, "info", `Job completed in ${elapsedMs}ms`, { result: result.data });
-
-      // Unblock dependent jobs
-      await this.unblockDependents(job.id);
-
-      // Update batch if needed
-      if (job.batch_id) await this.updateBatchProgress(job.batch_id);
-
-      log.info({ jobId: job.id, elapsedMs }, "Job completed");
-    } catch (err) {
-      const error = err as Error;
-      const elapsedMs = Date.now() - startTime;
-
-      await db.execute(sql`
-        UPDATE job_executions SET
-          status = 'failed',
-          completed_at = NOW(),
-          duration_ms = ${elapsedMs},
-          error_message = ${error.message},
-          error_stack = ${error.stack ?? ""}
-        WHERE id = ${executionId}
-      `);
-
-      await this.addLog(job.id, executionId, "error", `Job failed: ${error.message}`, { stack: error.stack });
-
-      const isExhausted = (job.attempt_count || 0) + 1 >= job.max_attempts;
-
-      if (isExhausted) {
-        // Move to DLQ
-        await db.execute(sql`
-          UPDATE jobs SET
-            status = 'dead',
-            failed_at = NOW(),
-            error_message = ${error.message},
-            error_stack = ${error.stack ?? ""},
-            updated_at = NOW()
-          WHERE id = ${job.id}
-        `);
-
-        // Check if queue has DLQ enabled
-        const queueResult = await db.execute<{ dlq_enabled: boolean }>(sql`
-          SELECT dlq_enabled FROM queues WHERE id = ${job.queue_id}
-        `);
-
-        if (queueResult[0]?.dlq_enabled) {
-          await db.execute(sql`
-            INSERT INTO dead_letter_queue (job_id, queue_id, reason, final_error, final_stack, attempt_count)
-            VALUES (${job.id}, ${job.queue_id}, 'Max attempts exceeded', ${error.message}, ${error.stack ?? ""}, ${job.max_attempts})
-            ON CONFLICT DO NOTHING
-          `);
-        }
-
-        if (job.batch_id) await this.updateBatchProgress(job.batch_id);
-        log.error({ jobId: job.id, attempts: job.max_attempts }, "Job exhausted — moved to DLQ");
-      } else {
-        // Retry with backoff
-        const delay = calculateDelay(DEFAULT_RETRY_POLICY, (job.attempt_count || 0) + 1);
-        const runAt = new Date(Date.now() + delay);
-
-        await db.execute(sql`
-          UPDATE jobs SET
-            status = 'queued',
-            run_at = ${runAt.toISOString()},
-            error_message = ${error.message},
-            error_stack = ${error.stack ?? ""},
-            failed_at = NOW(),
-            claimed_at = NULL,
-            started_at = NULL,
-            worker_id = NULL,
-            updated_at = NOW()
-          WHERE id = ${job.id}
-        `);
-
-        log.warn({ jobId: job.id, attempt: (job.attempt_count || 0) + 1, delay }, "Job failed — retrying");
-      }
-    } finally {
-      this.activeJobs.delete(job.id);
-    }
-  }
+  constructor(private readonly options: ExecutorOptions) {}
 
   get activeCount(): number {
-    return this.activeJobs.size;
+    return this.active.size;
   }
 
-  startTracking(jobId: string, promise: Promise<void>): void {
-    this.activeJobs.set(jobId, promise);
+  get activeJobIds(): string[] {
+    return [...this.active.keys()];
   }
 
   async waitForAll(): Promise<void> {
-    await Promise.allSettled(Array.from(this.activeJobs.values()));
+    await Promise.allSettled(this.active.values());
   }
 
-  private async addLog(jobId: string, executionId: string, level: string, message: string, metadata?: object): Promise<void> {
-    try {
-      await db.execute(sql`
-        INSERT INTO job_logs (job_id, execution_id, level, message, metadata)
-        VALUES (${jobId}, ${executionId}, ${level}, ${message}, ${metadata ? JSON.stringify(metadata) : null}::jsonb)
-      `);
-    } catch {
-      // Log failures should not interrupt job execution
+  /**
+   * Runs a claimed job. Never throws, and always frees its slot, whatever goes
+   * wrong. If the database fails in the middle, the job stays marked as ours
+   * and the next heartbeat hands it back to the queue.
+   */
+  run(job: ClaimedJob): Promise<void> {
+    const promise = this.execute(job)
+      .catch((err) => this.options.log.error({ err, jobId: job.id }, "Could not process job"))
+      .finally(() => this.active.delete(job.id));
+    this.active.set(job.id, promise);
+    return promise;
+  }
+
+  private async execute(job: ClaimedJob): Promise<void> {
+    const attempt = await this.start(job);
+    if (attempt === null) {
+      this.options.log.warn({ jobId: job.id }, "Job was taken back before it started");
+      return;
+    }
+
+    const startedAt = Date.now();
+    const outcome = await this.runHandler(job, attempt);
+    const elapsedMs = Date.now() - startedAt;
+
+    const saved = await this.withRetry(() =>
+      outcome.ok
+        ? this.complete(job, attempt, outcome.data, elapsedMs)
+        : this.fail(job, attempt, outcome.error, elapsedMs)
+    );
+    if (!saved) {
+      // The job was recovered while we were working, so another worker owns it.
+      this.options.log.warn({ jobId: job.id, attempt }, "Result discarded: this worker no longer owns the job");
     }
   }
 
-  private async unblockDependents(completedJobId: string): Promise<void> {
+  /** Every write after the claim is conditional on the claim still being ours. */
+  private owned(job: ClaimedJob, status: "claimed" | "running") {
+    return and(eq(jobs.id, job.id), eq(jobs.currentExecutionId, job.currentExecutionId), eq(jobs.status, status));
+  }
+
+  /** Returns the attempt number, or null if the claim is gone. */
+  private async start(job: ClaimedJob): Promise<number | null> {
+    return this.options.db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(jobs)
+        .set({
+          status: "running",
+          startedAt: sql`now()`,
+          attemptCount: sql`${jobs.attemptCount} + 1`,
+          updatedAt: sql`now()`,
+        })
+        .where(this.owned(job, "claimed"))
+        .returning({ attempt: jobs.attemptCount });
+      if (!row) return null;
+
+      await tx.insert(jobExecutions).values({
+        id: job.currentExecutionId,
+        jobId: job.id,
+        workerId: this.options.workerId,
+        attemptNumber: row.attempt,
+        status: "running",
+      });
+      await this.addLog(tx, job, "info", `Attempt ${row.attempt} of ${job.maxAttempts} started`);
+      await this.publish(tx, job, "job.started");
+      return row.attempt;
+    });
+  }
+
+  private async runHandler(job: ClaimedJob, attempt: number): Promise<Outcome> {
     try {
-      await db.execute(sql`
-        UPDATE jobs
-        SET status = 'queued', run_at = NOW(), updated_at = NOW()
-        WHERE status = 'scheduled'
-          AND depends_on @> ARRAY[${completedJobId}]::uuid[]
-          AND (
-            SELECT bool_and(dep.status = 'completed')
-            FROM jobs dep
-            WHERE dep.id = ANY(depends_on)
-          )
-      `);
+      const handler = this.options.handlers.find(job.name);
+      const data = await handler(job.payload, {
+        jobId: job.id,
+        attempt,
+        // A log line that cannot be saved must not fail the job.
+        log: (level, message, metadata) =>
+          this.addLog(this.options.db, job, level, message, metadata).catch((err) =>
+            this.options.log.warn({ err, jobId: job.id }, "Could not save job log")
+          ),
+      });
+      return { ok: true, data };
     } catch (err) {
-      log.warn({ err, completedJobId }, "Failed to unblock dependent jobs");
+      return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
     }
   }
 
-  private async updateBatchProgress(batchId: string): Promise<void> {
-    try {
-      await db.execute(sql`
-        UPDATE batch_jobs
-        SET
-          completed_jobs = (SELECT count(*) FROM jobs WHERE batch_id = ${batchId} AND status = 'completed'),
-          failed_jobs = (SELECT count(*) FROM jobs WHERE batch_id = ${batchId} AND status IN ('failed', 'dead')),
-          status = CASE
-            WHEN (
-              SELECT count(*) FROM jobs WHERE batch_id = ${batchId} AND status NOT IN ('completed', 'failed', 'dead', 'cancelled')
-            ) = 0 THEN
-              CASE WHEN (SELECT count(*) FROM jobs WHERE batch_id = ${batchId} AND status IN ('failed', 'dead')) > 0
-                THEN 'partial' ELSE 'completed' END
-            ELSE 'running'
-          END
-        WHERE id = (SELECT id FROM batch_jobs WHERE batch_id = ${batchId} LIMIT 1)
-      `);
-    } catch (err) {
-      log.warn({ err, batchId }, "Failed to update batch progress");
+  private async complete(job: ClaimedJob, attempt: number, data: unknown, elapsedMs: number): Promise<boolean> {
+    return this.options.db.transaction(async (tx) => {
+      const updated = await tx
+        .update(jobs)
+        .set({
+          status: "completed",
+          completedAt: sql`now()`,
+          result: data ?? null,
+          elapsedMs,
+          errorMessage: null,
+          errorStack: null,
+          currentExecutionId: null,
+          updatedAt: sql`now()`,
+        })
+        .where(this.owned(job, "running"))
+        .returning({ id: jobs.id });
+      if (updated.length === 0) return false;
+
+      await tx
+        .update(jobExecutions)
+        .set({ status: "completed", completedAt: sql`now()`, durationMs: elapsedMs, result: data ?? null })
+        .where(eq(jobExecutions.id, job.currentExecutionId));
+      await this.addLog(tx, job, "info", `Attempt ${attempt} completed in ${elapsedMs}ms`);
+      await this.releaseDependents(tx, job.id);
+      if (job.batchId) await updateBatchProgress(tx, job.batchId, this.options.projectId);
+      await this.publish(tx, job, "job.completed");
+      return true;
+    });
+  }
+
+  private async fail(job: ClaimedJob, attempt: number, error: Error, elapsedMs: number): Promise<boolean> {
+    return this.options.db.transaction(async (tx) => {
+      const [queue] = await tx
+        .select({ dlqEnabled: queues.deadLetterQueueEnabled, policy: retryPolicies })
+        .from(queues)
+        .leftJoin(retryPolicies, eq(queues.retryPolicyId, retryPolicies.id))
+        .where(eq(queues.id, job.queueId));
+
+      const exhausted = attempt >= job.maxAttempts;
+      const delayMs = exhausted ? 0 : calculateDelay(queue?.policy ?? DEFAULT_RETRY_POLICY, attempt);
+      const status = !exhausted ? "queued" : queue?.dlqEnabled ? "dead" : "failed";
+
+      const updated = await tx
+        .update(jobs)
+        .set({
+          status,
+          errorMessage: error.message,
+          errorStack: error.stack ?? null,
+          failedAt: sql`now()`,
+          elapsedMs,
+          currentExecutionId: null,
+          updatedAt: sql`now()`,
+          ...(exhausted
+            ? {}
+            : {
+                runAt: sql`now() + make_interval(secs => ${delayMs / 1000})`,
+                workerId: null,
+                claimedAt: null,
+                startedAt: null,
+              }),
+        })
+        .where(this.owned(job, "running"))
+        .returning({ id: jobs.id });
+      if (updated.length === 0) return false;
+
+      await tx
+        .update(jobExecutions)
+        .set({
+          status: "failed",
+          completedAt: sql`now()`,
+          durationMs: elapsedMs,
+          errorMessage: error.message,
+          errorStack: error.stack ?? null,
+          errorSignature: errorSignature(error.message),
+        })
+        .where(eq(jobExecutions.id, job.currentExecutionId));
+      await this.addLog(tx, job, "error", `Attempt ${attempt} failed after ${elapsedMs}ms: ${error.message}`);
+
+      if (!exhausted) {
+        await this.addLog(tx, job, "info", `Retrying in ${delayMs}ms`, { delayMs });
+        await this.publish(tx, job, "job.retrying");
+        return true;
+      }
+
+      if (status === "dead") {
+        await tx.insert(deadLetterQueue).values({
+          jobId: job.id,
+          queueId: job.queueId,
+          reason: "Max attempts exceeded",
+          finalError: error.message,
+          finalStack: error.stack ?? null,
+          attemptCount: attempt,
+        });
+        await this.addLog(tx, job, "error", `No attempts left. Moved to the dead letter queue.`);
+      }
+      if (job.batchId) await updateBatchProgress(tx, job.batchId, this.options.projectId);
+      await this.publish(tx, job, status === "dead" ? "job.dead" : "job.failed");
+      return true;
+    });
+  }
+
+  /** Queues jobs that were waiting for this one, once all their dependencies are complete. */
+  private async releaseDependents(tx: DbOrTx, jobId: string): Promise<void> {
+    await tx.execute(sql`
+      UPDATE jobs AS waiting
+      SET status = 'queued', updated_at = now()
+      WHERE waiting.status = 'scheduled'
+        AND waiting.run_at <= now()
+        AND ${jobId}::uuid = ANY(waiting.depends_on)
+        AND NOT EXISTS (
+          SELECT 1 FROM jobs AS dep
+          WHERE dep.id = ANY(waiting.depends_on) AND dep.status <> 'completed'
+        )
+    `);
+  }
+
+  private async addLog(
+    db: DbOrTx,
+    job: ClaimedJob,
+    level: LogLevel,
+    message: string,
+    metadata?: Record<string, unknown>
+  ): Promise<void> {
+    await db.insert(jobLogs).values({
+      jobId: job.id,
+      executionId: job.currentExecutionId,
+      level,
+      message,
+      metadata,
+      // now() is fixed for a whole transaction. The real clock keeps lines in order.
+      loggedAt: sql`clock_timestamp()`,
+    });
+  }
+
+  private publish(tx: DbOrTx, job: ClaimedJob, type: JobFlowEventType): Promise<void> {
+    return notify(tx, { type, projectId: this.options.projectId, queueId: job.queueId, jobId: job.id });
+  }
+
+  private async withRetry<T>(save: () => Promise<T>): Promise<T> {
+    for (const delayMs of SAVE_RETRY_DELAYS_MS) {
+      try {
+        return await save();
+      } catch (err) {
+        this.options.log.warn({ err, delayMs }, "Could not save the result, trying again");
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
+    return save();
   }
 }
