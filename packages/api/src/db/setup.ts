@@ -92,7 +92,8 @@ async function main(): Promise<void> {
         `Jobs in ${ignored.join(", ")} will not run. Clear WORKER_QUEUES in .env to watch every queue.`
     );
   }
-  console.log(`\nReady. Start everything with: npm run dev\n\n  Dashboard  http://localhost:5173\n  Email      ${DEMO_EMAIL}\n  Password   ${DEMO_PASSWORD}\n`);
+  const next = process.env.NODE_ENV === "production" ? "" : " Start everything with: npm run dev"; // in a container it is starting already
+  console.log(`\nReady.${next}\n\n  Dashboard  http://localhost:5173\n  Email      ${DEMO_EMAIL}\n  Password   ${DEMO_PASSWORD}\n`);
 }
 
 main().catch((err: Error) => {
