@@ -170,7 +170,8 @@ async function lostWorkers(db: Db, projectId: string, staleTimeoutMs: number) {
       AND w.last_heartbeat > now() - interval '24 hours'
       AND NOT EXISTS (
         SELECT 1 FROM workers r
-        WHERE r.project_id = w.project_id AND r.hostname = w.hostname AND r.registered_at > w.last_heartbeat
+        WHERE r.id <> w.id AND r.project_id = w.project_id AND r.hostname = w.hostname
+          AND r.registered_at > w.last_heartbeat
       )
     ORDER BY w.last_heartbeat DESC LIMIT 20
   `);
