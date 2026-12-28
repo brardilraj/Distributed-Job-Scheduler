@@ -22,13 +22,22 @@ export function useApi<T>(path: string, on?: (event: JobFlowEvent) => boolean): 
   const [version, setVersion] = useState(0);
   const reload = useCallback(() => setVersion((v) => v + 1), []);
 
+  const loading = useRef(false);
+
   useEffect(() => {
     const abort = new AbortController();
+    loading.current = true;
     api<Jsonify<T>>("GET", path, undefined, abort.signal).then(
-      (data) => setState({ path, data, error: null }),
+      (data) => {
+        if (abort.signal.aborted) return;
+        loading.current = false;
+        setState({ path, data, error: null });
+      },
       (error: Error) => {
+        if (abort.signal.aborted) return;
+        loading.current = false;
         // Keep showing what we have when only a refresh fails.
-        if (!abort.signal.aborted) setState((s) => ({ path, data: s.path === path ? s.data : undefined, error }));
+        setState((s) => ({ path, data: s.path === path ? s.data : undefined, error }));
       }
     );
     return () => abort.abort();
@@ -38,13 +47,18 @@ export function useApi<T>(path: string, on?: (event: JobFlowEvent) => boolean): 
   matches.current = on;
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = subscribe((event) => {
-      if (!timer && matches.current?.(event)) {
-        timer = setTimeout(() => {
-          timer = undefined;
-          reload();
-        }, REFETCH_EVERY_MS);
+    const refetch = () => {
+      // Reloading cancels the request that is running. With a slow API and steady
+      // events, nothing would ever arrive, so let it finish first.
+      if (loading.current) {
+        timer = setTimeout(refetch, REFETCH_EVERY_MS);
+        return;
       }
+      timer = undefined;
+      reload();
+    };
+    const unsubscribe = subscribe((event) => {
+      if (!timer && matches.current?.(event)) timer = setTimeout(refetch, REFETCH_EVERY_MS);
     });
     return () => {
       clearTimeout(timer);
