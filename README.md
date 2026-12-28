@@ -11,7 +11,7 @@ A distributed job scheduler built on PostgreSQL, with an LLM agent that investig
 You need Node 22 or newer and Docker.
 
 ```bash
-git clone https://github.com/brardilraj/Distributed-Job-Scheduler-Objective.git jobflow
+git clone https://github.com/brardilraj/Distributed-Job-Scheduler.git jobflow
 cd jobflow
 docker compose up -d postgres
 npm install
