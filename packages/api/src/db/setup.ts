@@ -33,7 +33,10 @@ function completeEnvFile(): void {
 
 /** The worker reads its key from PROJECT_API_KEY, so that variable decides the demo project's key. */
 function demoApiKey(): string {
-  const existing = process.env.PROJECT_API_KEY?.trim();
+  // An empty variable in the shell hides the one in .env. Without the second look,
+  // the key in .env would be replaced although a worker may be using it.
+  const saved = fs.existsSync(ENV_FILE) ? parse(fs.readFileSync(ENV_FILE)).PROJECT_API_KEY : undefined;
+  const existing = process.env.PROJECT_API_KEY?.trim() || saved?.trim();
   if (existing) return existing;
   const key = generateApiKey();
   if (fs.existsSync(ENV_FILE)) {
