@@ -13,6 +13,9 @@ import {
   index,
 } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
+import type { JobStatus, LogLevel, OrgRole, WorkerStatus } from "../status";
+import type { RetryStrategy } from "../retry";
+import type { Diagnosis, DiagnosisRunStatus, DiagnosisStep, ResolvedEvidence } from "../diagnosis";
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 
@@ -46,7 +49,7 @@ export const orgMembers = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
-    role: text("role").notNull().default("member"), // 'owner' | 'admin' | 'member' | 'viewer'
+    role: text("role").$type<OrgRole>().notNull().default("member"),
     joinedAt: timestamp("joined_at", { withTimezone: true }).defaultNow(),
   },
   (t) => ({
@@ -65,7 +68,9 @@ export const projects = pgTable(
       .references(() => organizations.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     slug: text("slug").notNull(),
-    apiKey: text("api_key").unique().notNull(),
+    // Only a SHA-256 hash is stored. The key itself is shown once, on creation.
+    apiKeyHash: text("api_key_hash").unique().notNull(),
+    apiKeyPrefix: text("api_key_prefix").notNull(),
     description: text("description"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
@@ -81,7 +86,7 @@ export const retryPolicies = pgTable("retry_policies", {
   id: uuid("id").primaryKey().defaultRandom(),
   projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
-  strategy: text("strategy").notNull().default("exponential"), // 'fixed' | 'linear' | 'exponential'
+  strategy: text("strategy").$type<RetryStrategy>().notNull().default("exponential"),
   maxAttempts: integer("max_attempts").notNull().default(3),
   initialDelayMs: bigint("initial_delay_ms", { mode: "number" }).notNull().default(1000),
   maxDelayMs: bigint("max_delay_ms", { mode: "number" }).notNull().default(60000),
@@ -128,11 +133,10 @@ export const jobs = pgTable(
       .notNull()
       .references(() => queues.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
-    payload: jsonb("payload").notNull().default(sql`'{}'::jsonb`),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
 
-    // Status lifecycle
-    status: text("status").notNull().default("queued"),
-    // 'queued'|'scheduled'|'claimed'|'running'|'completed'|'failed'|'dead'|'cancelled'
+    // Allowed changes are listed in JOB_TRANSITIONS (status.ts)
+    status: text("status").$type<JobStatus>().notNull().default("queued"),
 
     // Priority (lower = higher priority)
     priority: integer("priority").notNull().default(5),
@@ -153,6 +157,10 @@ export const jobs = pgTable(
 
     // Worker assignment
     workerId: uuid("worker_id"),
+    // Set on every claim and cleared when the claim ends. A worker may only write
+    // a result while this still matches its own claim, so a worker that lost the
+    // job to recovery cannot overwrite the newer run.
+    currentExecutionId: uuid("current_execution_id"),
 
     // Cron / recurring
     cronExpression: text("cron_expression"),
@@ -204,17 +212,20 @@ export const jobExecutions = pgTable(
       .references(() => jobs.id, { onDelete: "cascade" }),
     workerId: uuid("worker_id"),
     attemptNumber: integer("attempt_number").notNull(),
-    status: text("status").notNull(), // 'running'|'completed'|'failed'
+    status: text("status").$type<"running" | "completed" | "failed">().notNull(),
     startedAt: timestamp("started_at", { withTimezone: true }).defaultNow(),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     durationMs: bigint("duration_ms", { mode: "number" }),
     errorMessage: text("error_message"),
     errorStack: text("error_stack"),
+    // Error with IDs and numbers removed, so repeated failures can be matched
+    errorSignature: text("error_signature"),
     result: jsonb("result"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   },
   (t) => ({
     jobAttemptIdx: index("executions_job_attempt_idx").on(t.jobId, t.attemptNumber),
+    signatureIdx: index("executions_signature_idx").on(t.errorSignature, t.completedAt),
   })
 );
 
@@ -229,12 +240,14 @@ export const workers = pgTable(
       .references(() => projects.id, { onDelete: "cascade" }),
     hostname: text("hostname").notNull(),
     pid: integer("pid").notNull(),
-    status: text("status").notNull().default("idle"), // 'idle'|'busy'|'draining'|'offline'
+    status: text("status").$type<WorkerStatus>().notNull().default("idle"),
     concurrency: integer("concurrency").notNull().default(5),
     currentJobs: integer("current_jobs").notNull().default(0),
     queues: text("queues").array().default(sql`'{}'::text[]`),
     lastHeartbeat: timestamp("last_heartbeat", { withTimezone: true }).defaultNow(),
     registeredAt: timestamp("registered_at", { withTimezone: true }).defaultNow(),
+    // Set on a clean shutdown. A silent worker without it has crashed.
+    stoppedAt: timestamp("stopped_at", { withTimezone: true }),
     metadata: jsonb("metadata"),
   },
   (t) => ({
@@ -273,7 +286,7 @@ export const jobLogs = pgTable(
       .notNull()
       .references(() => jobs.id, { onDelete: "cascade" }),
     executionId: uuid("execution_id").references(() => jobExecutions.id),
-    level: text("level").notNull().default("info"), // 'debug'|'info'|'warn'|'error'
+    level: text("level").$type<LogLevel>().notNull().default("info"),
     message: text("message").notNull(),
     metadata: jsonb("metadata"),
     loggedAt: timestamp("logged_at", { withTimezone: true }).defaultNow(),
@@ -299,7 +312,9 @@ export const deadLetterQueue = pgTable(
     finalError: text("final_error"),
     finalStack: text("final_stack"),
     attemptCount: integer("attempt_count").notNull(),
-    aiSummary: text("ai_summary"),
+    // Written by the old single-prompt feature, sometimes with hardcoded text.
+    // No longer read or written. Kept so that upgrading does not drop data.
+    legacyAiSummary: text("ai_summary"),
     reviewed: boolean("reviewed").notNull().default(false),
     requeuedAt: timestamp("requeued_at", { withTimezone: true }),
     movedAt: timestamp("moved_at", { withTimezone: true }).defaultNow(),
@@ -321,7 +336,7 @@ export const scheduledJobs = pgTable(
       .references(() => queues.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     cronExpression: text("cron_expression").notNull(),
-    payload: jsonb("payload").notNull().default(sql`'{}'::jsonb`),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
     enabled: boolean("enabled").notNull().default(true),
     timezone: text("timezone").notNull().default("UTC"),
     maxAttempts: integer("max_attempts").notNull().default(3),
@@ -347,7 +362,7 @@ export const batchJobs = pgTable("batch_jobs", {
   totalJobs: integer("total_jobs").notNull().default(0),
   completedJobs: integer("completed_jobs").notNull().default(0),
   failedJobs: integer("failed_jobs").notNull().default(0),
-  status: text("status").notNull().default("pending"), // 'pending'|'running'|'completed'|'partial'
+  status: text("status").$type<"pending" | "running" | "completed" | "partial">().notNull().default("pending"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
 });
@@ -369,6 +384,42 @@ export const queueEvents = pgTable(
   },
   (t) => ({
     unprocessedIdx: index("events_unprocessed_idx").on(t.queueId, t.processed, t.createdAt),
+  })
+);
+
+// ─── Diagnosis Runs (LLM agent) ───────────────────────────────────────────────
+
+export const diagnosisRuns = pgTable(
+  "diagnosis_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    dlqId: uuid("dlq_id")
+      .notNull()
+      .references(() => deadLetterQueue.id, { onDelete: "cascade" }),
+    jobId: uuid("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    status: text("status").$type<DiagnosisRunStatus>().notNull().default("running"),
+    model: text("model").notNull(),
+    promptVersion: text("prompt_version").notNull(),
+    steps: jsonb("steps").$type<DiagnosisStep[]>().notNull().default(sql`'[]'::jsonb`),
+    output: jsonb("output").$type<Diagnosis<ResolvedEvidence>>(),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    latencyMs: integer("latency_ms"),
+    requestedBy: uuid("requested_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (t) => ({
+    dlqCreatedIdx: index("diagnosis_dlq_created_idx").on(t.dlqId, t.createdAt),
+    // At most one run in progress per dead letter entry
+    oneRunning: uniqueIndex("diagnosis_one_running_uniq").on(t.dlqId).where(sql`status = 'running'`),
   })
 );
 
@@ -425,4 +476,5 @@ export type JobLog = typeof jobLogs.$inferSelect;
 export type DeadLetterEntry = typeof deadLetterQueue.$inferSelect;
 export type ScheduledJob = typeof scheduledJobs.$inferSelect;
 export type BatchJob = typeof batchJobs.$inferSelect;
-export type RetryPolicy = typeof retryPolicies.$inferSelect;
+export type RetryPolicyRow = typeof retryPolicies.$inferSelect;
+export type DiagnosisRun = typeof diagnosisRuns.$inferSelect;

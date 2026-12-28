@@ -3,20 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "tsx watch --env-file=../../.env src/index.ts",
+    "dev": "tsx watch --clear-screen=false src/index.ts",
+    "start:src": "tsx src/index.ts",
     "build": "tsc",
-    "start": "node --env-file=../../.env dist/index.js"
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "mock-target": "tsx src/mockTarget.ts"
   },
   "dependencies": {
+    "@job-scheduler/shared": "*",
     "drizzle-orm": "^0.33.0",
-    "node-cron": "^3.0.3",
     "pino": "^9.3.2",
-    "postgres": "^3.4.4",
-    "uuid": "^10.0.0"
+    "pino-pretty": "^11.2.2",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^22.5.0",
-    "@types/uuid": "^10.0.0",
     "tsx": "^4.19.1",
     "typescript": "^5.5.4"
   }
