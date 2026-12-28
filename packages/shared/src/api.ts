@@ -134,7 +134,12 @@ export interface Overview {
     }[];
     stuckJobs: StuckJob[];
     lostWorkers: { id: string; hostname: string; lastHeartbeat: Date | null; heldJobs: number }[];
-    deadLetters: { unreviewed: number; inWindow: number; latest: DlqListItem[] };
+    deadLetters: {
+      unreviewed: number;
+      inWindow: number;
+      /** The same job failing with the same error is one problem, however often it happened. */
+      groups: { newestId: string; jobName: string; queueName: string; finalError: string | null; count: number; lastAt: Date | null }[];
+    };
     pausedQueues: { id: string; name: string; waiting: number }[];
   };
   totals: JobCounts;

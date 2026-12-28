@@ -1,5 +1,6 @@
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
+  errorSignature,
   JOB_STATUSES,
   type DlqListItem,
   type JobCounts,
@@ -14,6 +15,9 @@ import { deadLetterQueue, diagnosisRuns, jobs, queues, workers, type Db, type Wo
 
 /** A queue is failing when at least this share of its finished jobs failed. */
 const FAILING_SHARE = 0.2;
+/** Only this many of the newest dead letters are grouped, so the overview stays cheap. */
+const GROUPED_DEAD_LETTERS = 200;
+const MAX_GROUPS = 5;
 /** Active or waiting for longer than this counts as stuck. */
 const STUCK_MINUTES = 5;
 
@@ -220,6 +224,22 @@ export const dlqListColumns = {
   )`,
 };
 
+type DeadLetterGroup = Overview["attention"]["deadLetters"]["groups"][number];
+
+/** Expects the newest first. */
+function groupDeadLetters(
+  entries: { id: string; jobName: string; queueName: string; finalError: string | null; movedAt: Date | null }[]
+): DeadLetterGroup[] {
+  const groups = new Map<string, DeadLetterGroup>();
+  for (const { id, movedAt, ...entry } of entries) {
+    const key = `${entry.queueName} ${entry.jobName} ${errorSignature(entry.finalError)}`;
+    const group = groups.get(key);
+    if (group) group.count++;
+    else groups.set(key, { ...entry, newestId: id, lastAt: movedAt, count: 1 });
+  }
+  return [...groups.values()].slice(0, MAX_GROUPS);
+}
+
 export async function getOverview(
   db: Db,
   projectId: string,
@@ -227,7 +247,7 @@ export async function getOverview(
   staleTimeoutMs: number
 ): Promise<Overview> {
   const inProject = eq(queues.projectId, projectId);
-  const [byQueue, finished, times, series, stuck, lost, projectWorkers, dlqCounts, latestDlq, recent, projectQueues] =
+  const [byQueue, finished, times, series, stuck, lost, projectWorkers, dlqCounts, newestDlq, recent, projectQueues] =
     await Promise.all([
       countJobsByQueue(db, projectId),
       finishedByQueue(db, projectId, windowHours),
@@ -245,13 +265,13 @@ export async function getOverview(
         .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
         .where(inProject),
       db
-        .select(dlqListColumns)
+        .select({ id: deadLetterQueue.id, jobName: jobs.name, queueName: queues.name, finalError: deadLetterQueue.finalError, movedAt: deadLetterQueue.movedAt })
         .from(deadLetterQueue)
         .innerJoin(jobs, eq(deadLetterQueue.jobId, jobs.id))
         .innerJoin(queues, eq(deadLetterQueue.queueId, queues.id))
         .where(and(inProject, eq(deadLetterQueue.reviewed, false)))
         .orderBy(desc(deadLetterQueue.movedAt))
-        .limit(6),
+        .limit(GROUPED_DEAD_LETTERS),
       recentJobs(db, projectId),
       db.select({ id: queues.id, name: queues.name, paused: queues.paused }).from(queues).where(inProject),
     ]);
@@ -272,7 +292,7 @@ export async function getOverview(
         })),
       stuckJobs: stuck,
       lostWorkers: lost,
-      deadLetters: { ...(dlqCounts[0] ?? { unreviewed: 0, inWindow: 0 }), latest: latestDlq },
+      deadLetters: { ...(dlqCounts[0] ?? { unreviewed: 0, inWindow: 0 }), groups: groupDeadLetters(newestDlq) },
       pausedQueues: projectQueues
         .filter((q) => q.paused)
         .map((q) => ({ id: q.id, name: q.name, waiting: countsFor(byQueue, q.id).queued })),

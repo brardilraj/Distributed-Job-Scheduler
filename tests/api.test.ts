@@ -166,6 +166,27 @@ test("overview and metrics match a direct count, and failed includes dead", asyn
   assert.equal(metrics.throughput.at(-1).failed, 4);
 });
 
+test("the overview shows the same failure of the same job once, with a count", async () => {
+  const other = await createTenant(t.db);
+  const queue = await createQueue(t.db, other.projectId);
+  const fail = async (name: string, finalError: string, minutesAgo: number) => {
+    const job = await addJob(t.db, queue.id, { name, status: "dead" });
+    const movedAt = new Date(Date.now() - minutesAgo * 60_000);
+    const [entry] = await t.db.insert(deadLetterQueue).values({ jobId: job.id, queueId: queue.id, reason: "Max attempts exceeded", attemptCount: 3, finalError, movedAt }).returning();
+    return entry!.id;
+  };
+  await fail("ship", "Timed out after 1500ms", 9);
+  const newest = await fail("ship", "Timed out after 1731ms", 2);
+  await fail("ship", "connect ECONNREFUSED 10.0.0.1:80", 5);
+  await fail("bill", "Timed out after 1500ms", 7);
+
+  const { body } = await api.as(other)("GET", `/api/projects/${other.projectId}/overview`);
+  const { groups, unreviewed } = body.attention.deadLetters;
+  assert.equal(unreviewed, 4);
+  assert.deepEqual(groups.map((g: { jobName: string; count: number }) => [g.jobName, g.count]), [["ship", 2], ["ship", 1], ["bill", 1]]);
+  assert.equal(groups[0].newestId, newest);
+});
+
 test("silent workers are not counted as online, and clean shutdowns are not reported as lost", async () => {
   const other = await createTenant(t.db);
   const longAgo = new Date(Date.now() - 600_000);
