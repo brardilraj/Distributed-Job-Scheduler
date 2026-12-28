@@ -31,6 +31,6 @@ export function loadConfig(): ApiConfig {
     rateLimitPerMinute: intEnv("RATE_LIMIT_PER_MINUTE", 1200),
     staleTimeoutMs: intEnv("WORKER_STALE_TIMEOUT_MS", 30000),
     geminiApiKey: geminiApiKey ? geminiApiKey : null,
-    geminiModel: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+    geminiModel: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   };
 }

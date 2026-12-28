@@ -206,7 +206,7 @@ async function main(): Promise<void> {
   const parallel = Number(values.parallel);
   if (!(rpm > 0) || !(parallel >= 1)) throw new Error("--rpm and --parallel must be positive numbers");
 
-  const model = values.offline ? null : new GeminiModel(apiKey!, process.env.GEMINI_MODEL || "gemini-3.8-flash");
+  const model = values.offline ? null : new GeminiModel(apiKey!, process.env.GEMINI_MODEL || "gemini-3.5-flash-lite");
   const earlier = values.resume ? readEarlier(values.resume, model?.name ?? null, values.split) : null;
   const cases = CASES.filter((c) => values.split === "all" || c.split === values.split);
   console.log(`${cases.length} cases, ${model ? `model ${model.name}, at most ${rpm} requests per minute` : "offline"}`);

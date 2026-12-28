@@ -24,7 +24,7 @@ Open <http://localhost:5173> and choose **Use the demo account**. Then open **De
 - `npm run setup` creates `.env`, applies the schema and adds demo data. It is safe to run again.
 - `npm run dev` starts the API, one worker, the dashboard and a small local server that the demo jobs call. The demo needs no internet access.
 - For AI diagnosis, put a [Gemini API key](https://aistudio.google.com/apikey) in `.env` as `GEMINI_API_KEY` and restart. Without one, everything else works, the dashboard says that AI is off, and a rule-based check is offered, labelled as such.
-- If Diagnose reports that the Gemini API is unavailable, the default model `gemini-3.8-flash` is probably overloaded, which was common on a free key in December 2026. Set `GEMINI_MODEL=gemini-3.5-flash-lite` in `.env`. The evals below used that model.
+- The default model is `gemini-3.5-flash-lite`, the one evaluated below. `GEMINI_MODEL` in `.env` selects another. Check its daily limit first: in December 2026 a free key allowed 20 requests a day for `gemini-3.8-flash`, which is about 7 diagnoses.
 - To run everything in containers instead: `docker compose up --build`.
 - On Windows, avoid Node 24.15.0. It has a [bug in its TCP code](https://github.com/nodejs/node/issues/62991) that stops processes at random. 24.16 fixes it.
 
@@ -97,7 +97,7 @@ How to read this:
 - The agent wins where the error message misleads. Of the 5 such cases it got 5 and then 4 right. The lookup and the original prompt got none. On plain failures the lookup is as good, and it is free. The agent uses about 16 times the input tokens of a single prompt and takes about 7 seconds longer.
 - It can sound sure and be wrong. In both runs, a job that ended with "exit code 1" and nothing else should have been `unknown`, but the agent said `invalid_payload` with 80% confidence. In the second run it was also 100% sure of a wrong `timeout`. Read the evidence, not the confidence. The lookup got all three `unknown` cases right.
 - The original prompt gets only the last error and the payload, as in the first version of this project. It was not improved, only moved to the same model and output format.
-- The default model `gemini-3.8-flash` has not been evaluated. Google's API was overloaded and answered it with HTTP 503, or not at all, at every try that day.
+- Only `gemini-3.5-flash-lite` has been evaluated. The larger `gemini-3.8-flash` was overloaded during the runs, and one full eval needs about 110 requests, more than a free key allows for it in a day.
 - The same author wrote the cases and the prompt, and 30 cases is a small set. Differences of one or two cases mean little.
 
 To run it yourself, set `GEMINI_API_KEY` in `.env`, then:
