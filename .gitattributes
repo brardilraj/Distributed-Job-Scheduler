@@ -2,3 +2,5 @@
 * text=auto eol=lf
 *.png binary
 *.gif binary
+# Old commits contain a Word file. Git for Windows fails to diff it without this.
+*.docx binary
