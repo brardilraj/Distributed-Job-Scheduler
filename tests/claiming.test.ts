@@ -37,8 +37,15 @@ test("the concurrency limit holds with several workers", async () => {
   let running = 0;
   let peak = 0;
   let finished = 0;
+  // The first jobs wait until three run at once. Without this, a slow machine
+  // can finish one before the next starts, and the limit is never reached.
+  let limitReached = () => {};
+  const atLimit = new Promise<void>((resolve) => (limitReached = resolve));
+  const giveUp = setTimeout(() => limitReached(), 10_000);
   const work = async () => {
     peak = Math.max(peak, ++running);
+    if (running === 3) limitReached();
+    await atLimit;
     await new Promise((resolve) => setTimeout(resolve, 5));
     running--;
     finished++;
@@ -56,6 +63,7 @@ test("the concurrency limit holds with several workers", async () => {
     }
   };
   await Promise.all(Array.from({ length: 8 }, worker));
+  clearTimeout(giveUp);
 
   assert.equal(finished, 40);
   assert.equal(peak, 3, "the limit was reached, and never passed");
